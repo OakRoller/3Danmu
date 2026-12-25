@@ -256,7 +256,8 @@ static bool s_pref_force_sw = false;
  * 挂起时把播放暂停,下载环满了自然停,回来由用户自己按继续。 */
 static volatile int s_suspend_req = 0;
 void player_notify_suspend(void) { s_suspend_req = 1; }
-static int s_pref_3d = 0;           /* 裸眼 3D:0=关 1=开 */
+/* 裸眼 3D:0=关 1=平行眼(左眼画面在左) 2=交叉眼(左眼画面在右) */
+static int s_pref_3d = 0;
 static char s_cur_title[160];
 
 static int s_cur_qn = 16;
@@ -321,9 +322,9 @@ static int  s_dm_area = 0;         /* 弹幕覆盖范围 0全屏 1半屏 2四分
  * 而 3D 模式下那两个值已经被左右分屏占用了,两套逻辑叠在一起很容易
  * 画出半张脸。拉伸只改绘制时的缩放系数,和 3D、和硬解/软解都正交,
  * 中途切换也不用重开纹理 —— 这是唯一一个「随时能改、改完立刻生效」
- * 的实现方式。想要原始比例就选「自动」。 */
+ * 的实现方式。 */
 static const struct { const char *name; int w, h; } ASPECTS[] = {
-	{ "自动", 0,  0  },   /* 片源原始比例(默认) */
+	{ "原始比例", 0, 0 }, /* 片源原始比例(默认) */
 	{ "16:9", 16, 9  },
 	{ "9:16", 9,  16 },
 	{ "4:3",  4,  3  },
@@ -341,10 +342,14 @@ static void calc_output_size(Player *p) {
 	if (s_pref_aspect > 0 && s_pref_aspect < ASPECT_N) {
 		aw = ASPECTS[s_pref_aspect].w;
 		ah = ASPECTS[s_pref_aspect].h;
-	} else {                       /* 自动:片源原始比例 */
+	} else {                       /* 原始比例:片源原始比例 */
 		aw = p->vw > 0 ? p->vw : 16;
 		ah = p->vh > 0 ? p->vh : 9;
 	}
+	/* 3D 左右分屏时每只眼只取源画面的一半宽度。若仍按完整画面的
+	 * 比例铺满输出框,半宽画面会被横向拉长一倍;所以把宽高比减半
+	 * (16:9 → 8:9),再按屏幕等比贴合。 */
+	if (s_pref_3d != 0) ah *= 2;
 	int ow = SCREEN_W;
 	int oh = (int)((long)ah * SCREEN_W / aw);
 	if (oh > SCREEN_H) {           /* 贴宽放不下 → 改成贴高 */
@@ -799,20 +804,22 @@ static void video_upload(Player *p, int bufidx) {
 	                        VID_TRANSFER_FLAGS);
 }
 
-/* sbs:左右分屏 3D 模式。eye 0=左眼 1=右眼。
- * SBS 视频每帧 = 左半给左眼 + 右半给右眼,这里只需把纹理坐标切半;
- * 半宽画面拉伸回全宽正好复原比例(B 站 3D 片源多为半宽 SBS) */
+/* mode:0=关 1=平行眼(左眼取左半、右眼取右半)
+ *       2=交叉眼(左眼取右半、右眼取左半)。eye 0=左眼 1=右眼。
+ * SBS 视频每帧左右各一幅,这里按观察方式切分纹理坐标。 */
 /* xshift:会聚平移(像素)。左眼负、右眼正 = 非交叉视差,
  * 整个画面往屏幕"里"推;幅度随 3D 滑块,实现深度可调。
  * 弹幕是反方向(交叉视差),所以始终浮在视频前方 */
-static void video_draw_top(Player *p, bool sbs, int eye, float xshift) {
+static void video_draw_top(Player *p, int mode, int eye, float xshift) {
 	if (!p->tex_ok) return;
 	float u0 = 0.0f, u1 = (float)p->vw / (float)p->tex_w;
 	int srcw = p->vw;
-	if (sbs) {
+	if (mode != 0) {
 		float half = u1 * 0.5f;
-		if (eye == 0) u1 = half;
-		else          u0 = half;
+		int src_eye = eye;
+		if (mode == 2) src_eye ^= 1;   /* 交叉眼:左右眼交换 */
+		if (src_eye == 0) u1 = half;
+		else              u0 = half;
 		srcw = p->vw / 2;
 		if (srcw < 1) srcw = 1;
 	}
@@ -2551,6 +2558,8 @@ static int player_play_inner(const char *url, const char *title) {
 	Player *p = &s_player;
 	memset(p, 0, sizeof(*p));
 	p->vstream = p->astream = -1;
+	s_pref_3d = 0;          /* 每个视频默认 2D,要 3D 手动开 */
+	ui_set_3d(false);
 	p->ret = -1;
 	int ret = -1;
 	Thread dl_th = NULL;
@@ -2664,8 +2673,8 @@ static int player_play_inner(const char *url, const char *title) {
 	p->vh = vpar->height;
 	calc_output_size(p);
 	/* 调试台只吃 ASCII(中文会被滤成 ?),所以打档位号不打 name */
-	printf("video %dx%d -> %dx%d (aspect pref=%d)\n",
-	       p->vw, p->vh, p->ow, p->oh, s_pref_aspect);
+	printf("video %dx%d -> %dx%d (aspect pref=%d, 3d=%d)\n",
+	       p->vw, p->vh, p->ow, p->oh, s_pref_aspect, s_pref_3d);
 	if (p->fmt->duration > 0)
 		p->duration = (double)p->fmt->duration / AV_TIME_BASE;
 	p->fps = av_q2d(p->fmt->streams[p->vstream]->avg_frame_rate);
@@ -2787,8 +2796,6 @@ static int player_play_inner(const char *url, const char *title) {
 	dm_set_size(s_dm_size);     /* 让模块与设置页显示一致 */
 	dm_set_area(s_dm_area);
 	sub_set_size(s_sub_size);
-	s_pref_3d = 0;          /* 每个视频默认 2D,要 3D 手动开 */
-	ui_set_3d(false);
 	p->start_ms = osGetTime();
 
 	/* 启动 worker:优先 New3DS 附加核心 */
@@ -3098,7 +3105,8 @@ static int player_play_inner(const char *url, const char *title) {
 			ui_begin();
 			/* 3D 开启时上屏画两遍:左眼 + 右眼。弹幕加视差偏移
 			 *(左 + 右 -,交叉视差 = 浮在画面前方),深度跟随 3D 滑块 */
-			float slider = s_pref_3d ? ui_slider_3d() : 0.0f;
+			bool stereo = s_pref_3d != 0;
+			float slider = stereo ? ui_slider_3d() : 0.0f;
 			/* 滑块 = 连续的会聚旋钮(模拟 3DS 游戏手感):
 			 * 低位 ≈ 零平移(深度全由片源决定),推满 = 每眼 5px 往里推。
 			 * 立体强弱本身来自片源视差,平移只是把深度范围整体进出;
@@ -3106,9 +3114,9 @@ static int player_play_inner(const char *url, const char *title) {
 			 * 和官方游戏推满一样,回拉即缓解 */
 			float vid_px = slider * 5.0f;
 			float dm_px = slider * 3.0f;
-			for (int eye = 0; eye < (s_pref_3d ? 2 : 1); eye++) {
+			for (int eye = 0; eye < (stereo ? 2 : 1); eye++) {
 				if (eye == 1) ui_begin_top_right();
-				if (have_pic) video_draw_top(p, s_pref_3d != 0, eye,
+				if (have_pic) video_draw_top(p, s_pref_3d, eye,
 				                             eye == 0 ? -vid_px : vid_px);
 				if (s_pref_danmaku)
 					dm_draw(dm_clock, eye == 0 ? dm_px : -dm_px);
@@ -3337,9 +3345,12 @@ static int player_play_inner(const char *url, const char *title) {
 				else if (!bili_logged_in())     snprintf(sub_state, sizeof sub_state, "开 · 需登录");
 				else                            snprintf(sub_state, sizeof sub_state, "开 · 本片无轨");
 				UiRow rows[PS_N];
-				rows[PS_3D]     = (UiRow){ "裸眼 3D", s_pref_3d ? "开" : "关",
+				rows[PS_3D]     = (UiRow){ "裸眼 3D",
+					s_pref_3d == 1 ? "平行眼" : s_pref_3d == 2 ? "交叉眼" : "关",
 					"把左右分屏(SBS)片源变成\n立体画面,弹幕浮在前方,\n"
-					"深度随机身 3D 滑块。\n\n普通 2D 片开了只会花屏 ——\n它需要专门的片源。" };
+					"深度随机身 3D 滑块。\n\n"
+					"平行眼:左眼画面在左。\n交叉眼:左眼画面在右。\n"
+					"普通 2D 片开了只会花屏 ——\n它需要专门的片源。" };
 				rows[PS_SUB]    = (UiRow){ "CC 字幕", sub_state,
 					"中文字幕轨,人工优先、\nAI 兜底。需要登录。\n"
 					"很多视频根本没有字幕轨,\n那时显示「本片无轨」。" };
@@ -3348,8 +3359,9 @@ static int player_play_inner(const char *url, const char *title) {
 					"字体的点对点尺寸;\n小和大是拿清晰度换大小。" };
 				rows[PS_SUBSZ]  = (UiRow){ "字幕字号", sz3[s_sub_size], NULL };
 				rows[PS_ASPECT] = (UiRow){ "画面比例", ASPECTS[s_pref_aspect].name,
-					"自动 = 按片源原始比例。\n其余档位是**拉伸**到该比例,\n"
-					"不是裁切 —— 用来去掉上下\n黑边,或把竖屏片撑大。\n改完当场生效,并且记住。" };
+					"原始比例 = 不拉伸、不压缩。\n其余档位是**拉伸**到该比例,\n"
+					"不是裁切 —— 用来去掉上下\n黑边,或把竖屏片撑大。\n"
+					"开 3D 后宽度自动减半,\n16:9 会变成 8:9 播放。\n改完当场生效,并且记住。" };
 				rows[PS_AREA]   = (UiRow){ "弹幕范围", area4[s_dm_area],
 					"弹幕从上屏顶部往下占多少。\n不想挡脸就往小调。\n"
 					"实际剩几行由「范围 x 字号」\n共同决定。" };
@@ -3377,8 +3389,9 @@ static int player_play_inner(const char *url, const char *title) {
 				                       (kUp & KEY_TOUCH) != 0, tp.px, tp.py);
 				switch (hit) {
 				case PS_3D:
-					s_pref_3d = !s_pref_3d;
+					s_pref_3d = (s_pref_3d + 1) % 3;
 					ui_set_3d(s_pref_3d != 0);
+					calc_output_size(p);
 					break;
 				case PS_SUB:
 					s_pref_sub = !s_pref_sub;

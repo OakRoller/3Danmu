@@ -1,0 +1,42 @@
+name: Build
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm:latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache FFmpeg portlib
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/devkitpro/portlibs/3ds
+          key: 3ds-ffmpeg-6.1.2-v1
+
+      - name: Build FFmpeg portlib
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: |
+          chmod +x build-ffmpeg-3ds.sh
+          ./build-ffmpeg-3ds.sh
+
+      - name: Build 3danmu
+        run: make -j"$(nproc)"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: 3danmu-3dsx
+          path: |
+            3danmu.3dsx
+            3danmu.smdh
+          if-no-files-found: error
