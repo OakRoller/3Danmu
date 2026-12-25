@@ -32,7 +32,7 @@ jobs:
       - name: Install CIA tools
         run: |
           curl -fsSL -o /tmp/makerom.zip \
-            https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.19.0/makerom-v0.19.0-ubuntu_x86_64.zip
+            https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.18.4/makerom-v0.18.4-ubuntu_x86_64.zip
           unzip -j /tmp/makerom.zip makerom -d /usr/local/bin
           chmod +x /usr/local/bin/makerom
           curl -fsSL -o /tmp/bannertool.tar.gz \
