@@ -36,9 +36,17 @@ jobs:
           unzip -j /tmp/makerom.zip makerom -d /usr/local/bin
           chmod +x /usr/local/bin/makerom
           curl -fsSL -o /tmp/bannertool.tar.gz \
-            https://github.com/carstene1ns/3ds-bannertool/releases/download/1.2.3/bannertool-1.2.3-linux.tar.gz
+            https://github.com/carstene1ns/3ds-bannertool/archive/refs/tags/1.2.3.tar.gz
           tar xzf /tmp/bannertool.tar.gz -C /tmp
-          install -m755 /tmp/bannertool-1.2.3-linux/bannertool /usr/local/bin/
+          cd /tmp/3ds-bannertool-1.2.3
+          g++ -std=c++17 -O2 '-DVERSION="1.2.3"' \
+            -DSTBI_ONLY_PNG -DSTBI_NO_LINEAR -DSTBI_NO_STDIO \
+            -DSTB_VORBIS_NO_PUSHDATA_API -DSTB_VORBIS_NO_STDIO \
+            -DDR_WAV_NO_STDIO -Isource -Isource/pc \
+            source/main.cpp source/log.cpp source/types.cpp source/utils.cpp \
+            source/3ds/cbmd.cpp source/3ds/cwav.cpp source/3ds/lz11.cpp \
+            source/pc/stb_image.cpp source/pc/stb_vorbis.cpp source/pc/dr_wav.cpp \
+            -o /usr/local/bin/bannertool
 
       - name: Build 3danmu
         run: |
