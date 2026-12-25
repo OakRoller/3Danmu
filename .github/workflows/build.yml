@@ -29,14 +29,28 @@ jobs:
           chmod +x build-ffmpeg-3ds.sh
           ./build-ffmpeg-3ds.sh
 
+      - name: Install CIA tools
+        run: |
+          curl -fsSL -o /tmp/makerom.zip \
+            https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.19.0/makerom-v0.19.0-ubuntu_x86_64.zip
+          unzip -j /tmp/makerom.zip makerom -d /usr/local/bin
+          chmod +x /usr/local/bin/makerom
+          curl -fsSL -o /tmp/bannertool.tar.gz \
+            https://github.com/carstene1ns/3ds-bannertool/releases/download/1.2.3/bannertool-1.2.3-linux.tar.gz
+          tar xzf /tmp/bannertool.tar.gz -C /tmp
+          install -m755 /tmp/bannertool-1.2.3-linux/bannertool /usr/local/bin/
+
       - name: Build 3danmu
-        run: make -j"$(nproc)"
+        run: |
+          make -j"$(nproc)"
+          make cia
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: 3danmu-3dsx
+          name: 3danmu
           path: |
             3danmu.3dsx
             3danmu.smdh
+            3danmu.cia
           if-no-files-found: error
