@@ -324,7 +324,7 @@ static int  s_dm_area = 0;         /* 弹幕覆盖范围 0全屏 1半屏 2四分
  * 中途切换也不用重开纹理 —— 这是唯一一个「随时能改、改完立刻生效」
  * 的实现方式。 */
 static const struct { const char *name; int w, h; } ASPECTS[] = {
-	{ "原始比例", 0, 0 }, /* 片源原始比例(默认) */
+	{ "自动", 0,  0  },   /* 片源原始比例(默认) */
 	{ "16:9", 16, 9  },
 	{ "9:16", 9,  16 },
 	{ "4:3",  4,  3  },
@@ -339,17 +339,19 @@ static int s_pref_aspect = 0;
  * 【必须能重复调用】设置页里改一档就现调一次,靠的就是它无副作用。 */
 static void calc_output_size(Player *p) {
 	int aw, ah;
-	if (s_pref_aspect > 0 && s_pref_aspect < ASPECT_N) {
+	bool auto_aspect = !(s_pref_aspect > 0 && s_pref_aspect < ASPECT_N);
+	if (!auto_aspect) {
 		aw = ASPECTS[s_pref_aspect].w;
 		ah = ASPECTS[s_pref_aspect].h;
-	} else {                       /* 原始比例:片源原始比例 */
+	} else {                       /* 自动:片源原始比例 */
 		aw = p->vw > 0 ? p->vw : 16;
 		ah = p->vh > 0 ? p->vh : 9;
 	}
-	/* 3D 左右分屏时每只眼只取源画面的一半宽度。若仍按完整画面的
-	 * 比例铺满输出框,半宽画面会被横向拉长一倍;所以把宽高比减半
-	 * (16:9 → 8:9),再按屏幕等比贴合。 */
-	if (s_pref_3d != 0) ah *= 2;
+	/* 自动档位下,3D 左右分屏时每只眼只取源画面的一半宽度。若仍按
+	 * 完整画面的比例铺满输出框,半宽画面会被横向拉长一倍;所以把
+	 * 宽高比减半(16:9 → 8:9),再按屏幕等比贴合。强制比例档位是
+	 * 用户明确指定要拉伸到该比例,不参与这项修正。 */
+	if (auto_aspect && s_pref_3d != 0) ah *= 2;
 	int ow = SCREEN_W;
 	int oh = (int)((long)ah * SCREEN_W / aw);
 	if (oh > SCREEN_H) {           /* 贴宽放不下 → 改成贴高 */
@@ -3359,9 +3361,10 @@ static int player_play_inner(const char *url, const char *title) {
 					"字体的点对点尺寸;\n小和大是拿清晰度换大小。" };
 				rows[PS_SUBSZ]  = (UiRow){ "字幕字号", sz3[s_sub_size], NULL };
 				rows[PS_ASPECT] = (UiRow){ "画面比例", ASPECTS[s_pref_aspect].name,
-					"原始比例 = 不拉伸、不压缩。\n其余档位是**拉伸**到该比例,\n"
+					"自动 = 按片源原始比例,\n不拉伸、不压缩。\n"
+					"其余档位是**拉伸**到该比例,\n"
 					"不是裁切 —— 用来去掉上下\n黑边,或把竖屏片撑大。\n"
-					"开 3D 后宽度自动减半,\n16:9 会变成 8:9 播放。\n改完当场生效,并且记住。" };
+					"自动档位开 3D 后宽度减半,\n16:9 会变成 8:9 播放。\n改完当场生效,并且记住。" };
 				rows[PS_AREA]   = (UiRow){ "弹幕范围", area4[s_dm_area],
 					"弹幕从上屏顶部往下占多少。\n不想挡脸就往小调。\n"
 					"实际剩几行由「范围 x 字号」\n共同决定。" };
