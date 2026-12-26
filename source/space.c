@@ -22,9 +22,6 @@
 
 static char s_toast[96] = "";
 static u64 s_toast_until = 0;
-static bool (*s_login_cb)(void) = NULL;
-
-void space_set_login_cb(bool (*cb)(void)) { s_login_cb = cb; }
 
 static void set_toast(const char *msg) {
 	snprintf(s_toast, sizeof(s_toast), "%s", msg ? msg : "");
@@ -471,10 +468,8 @@ int space_open(int64_t mid, const char *name_hint, BiliVideo *picked) {
 
 		if (want_back) { thumb_stop(); return 0; }
 		if (want_follow) {
-			bool proceed = bili_logged_in();
-			if (!proceed && s_login_cb) proceed = s_login_cb();
-			if (!proceed) {
-				set_toast("请先登录");
+			if (!bili_logged_in()) {
+				set_toast("请登录");
 			} else {
 				bool want = !s_user.followed;
 				if (bili_follow(s_mid, want) == 0) {

@@ -1209,7 +1209,6 @@ int main(void) {
 	}
 	ime_init();   /* 加载拼音词库(约 1MB,失败则输入退化为英文) */
 	player_set_login_cb(login_cb);
-	space_set_login_cb(login_cb);
 	/* 开流阶段沿用列表页那一屏,状态写在状态条上(见 player.h) */
 	player_set_busy_cb(busy_frame);
 
