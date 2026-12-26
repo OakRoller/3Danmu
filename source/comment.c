@@ -7,6 +7,7 @@
 #include "comment.h"
 #include <time.h>
 #include "bili.h"
+#include "keymap.h"
 #include "net.h"
 #include "ui.h"
 
@@ -187,7 +188,8 @@ static void cm_thread(void *arg) {
 	if (s_n == 0) {
 		/* 空评论区是常态(冷门视频、刚发布的视频),不该像出错一样冷冰冰 */
 		if (req_failed)
-			snprintf(s_err, sizeof(s_err), "评论没加载出来,B 退出再进来试试");
+			snprintf(s_err, sizeof(s_err), "评论没加载出来,%s 退出再进来试试",
+			         keymap_label(KM_BACK));
 		else
 			snprintf(s_err, sizeof(s_err), "还没有人评论  ( ´ ▽ ` )ﾉ");
 	}
@@ -453,8 +455,13 @@ bool comment_draw(bool touch_down, bool touch_held, float tx, float ty) {
 	/* 底栏:一行操作提示,和设置页/列表页同一风格 */
 	ui_rect_z(0, 240 - s_foot_h, 0.6f, 320, s_foot_h,
 	          C2D_Color32(0x1A, 0x1A, 0x22, 0xFF));
-	ui_text_z(8, 240.0f - s_foot_h + 4.0f, 0.7f, CM_TIP, UI_COL_DIM,
-	          "B 返回  /  拖动滚屏,到底自动加载");
+	{
+		char foot[96];
+		snprintf(foot, sizeof(foot), "%s 返回  /  拖动滚屏,到底自动加载",
+		         keymap_label(KM_BACK));
+		ui_text_clipped_z(8, 240.0f - s_foot_h + 4.0f, 0.7f, CM_TIP,
+		                  UI_COL_DIM, foot, 304);
+	}
 
 	return want_close;
 }

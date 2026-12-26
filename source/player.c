@@ -24,6 +24,7 @@
 #include "thread_util.h"
 #include "net.h"
 #include "settings.h"
+#include "keymap.h"
 #include "ui.h"
 #include "danmaku.h"
 #include "ime.h"
@@ -2519,7 +2520,8 @@ static int run_open(Player *p, int (*fn)(Player *), const char *msg,
 	bool cancelling = false;
 	while (!job.done && aptMainLoop()) {
 		hidScanInput();
-		if (!cancelling && (hidKeysDown() & KEY_B)) {
+		if (!cancelling &&
+		    keymap_pressed(KM_BACK, hidKeysDown(), hidKeysHeld())) {
 			cancelling = true;
 			p->quit = 1;              /* 读回调看到它就返回错误 */
 			p->ring.quit = 1;
@@ -2527,9 +2529,11 @@ static int run_open(Player *p, int (*fn)(Player *), const char *msg,
 		}
 		/* 不换成「正在取消」:掐掉连接后阻塞调用很快就带错误返回了,
 		 * 为这一瞬间换一句话,看着反倒像又开始干别的活。只收起 B 的提示 */
-		char m[96];
+		char m[112];
+		char cmsg[32];
+		snprintf(cmsg, sizeof(cmsg), "   (%s 取消)", keymap_label(KM_BACK));
 		snprintf(m, sizeof(m), "%s%s%s", msg, dots[(osGetTime() / 300) % 4],
-		         cancelling ? "" : "   (B 取消)");
+		         cancelling ? "" : cmsg);
 		if (s_busy_cb) {
 			/* 沿用调用方原来那一屏(列表页),只把状态写进状态条 ——
 			 * 这一步还没有画面可显示,专门开一屏只是让人以为已经切走了 */
@@ -2947,19 +2951,20 @@ static int player_play_inner(const char *url, const char *title) {
 			bool holding = (kHeld & KEY_TOUCH) != 0;      /* 持续按住 */
 			if (holding) hidTouchRead(&tp);
 
-			if (kDown & KEY_B) {
+			if (keymap_pressed(KM_BACK, kDown, kHeld)) {
 				if (in_pages) { in_pages = false; }
 				else if (in_comments) { in_comments = false; }
 				else if (in_psettings) { in_psettings = false; }
 				else { p->quit = 1; ret = 0; break; }
 			}
-			bool do_pause = (kDown & KEY_A) != 0;
+			bool do_pause = keymap_pressed(KM_PLAY, kDown, kHeld);
 			if (s_suspend_req) {          /* HOME 挂起:只暂停,不切换 */
 				s_suspend_req = 0;
 				if (!p->pause) do_pause = true;
 			}
 			bool want_dm_input = false;
-			if (kDown & KEY_X) p->sync_mode = !p->sync_mode;
+			if (keymap_pressed(KM_SYNC, kDown, kHeld))
+				p->sync_mode = !p->sync_mode;
 
 			/* 帧到点:上传纹理 */
 			if (p->mb_full && p->mb_gen != p->seek_gen) {
@@ -3315,8 +3320,14 @@ static int player_play_inner(const char *url, const char *title) {
 				 * 位置全部由实测行高推,别写死 y ——
 				 * 写死过一次,说明行的下沿正好压在状态条的底色上。 */
 				{
-					ui_text(8, hint_y, UI_SHARP, UI_COL_DIM,
-					        "滑动翻找   点按播放   B 返回");
+					{
+						char hint[64];
+						snprintf(hint, sizeof(hint),
+						         "滑动翻找   点按播放   %s 返回",
+						         keymap_label(KM_BACK));
+						ui_text_clipped(8, hint_y, UI_SHARP, UI_COL_DIM,
+						                hint, 306);
+					}
 					ui_rect(6, bar_y, 308, bar_h,
 					        C2D_Color32(0x26, 0x26, 0x30, 0xFF));
 					char sb[96];
@@ -3347,6 +3358,10 @@ static int player_play_inner(const char *url, const char *title) {
 				else if (!bili_logged_in())     snprintf(sub_state, sizeof sub_state, "开 · 需登录");
 				else                            snprintf(sub_state, sizeof sub_state, "开 · 本片无轨");
 				UiRow rows[PS_N];
+				char backhelp[64];
+				snprintf(backhelp, sizeof(backhelp),
+				         "回到播放控制。\n%s 键同样可以。",
+				         keymap_label(KM_BACK));
 				rows[PS_3D]     = (UiRow){ "裸眼 3D",
 					s_pref_3d == 1 ? "平行眼" : s_pref_3d == 2 ? "交叉眼" : "关",
 					"把左右分屏(SBS)片源变成\n立体画面,弹幕浮在前方,\n"
@@ -3374,7 +3389,7 @@ static int player_play_inner(const char *url, const char *title) {
 					"嘴型更准但跳得频繁。\n\n硬件解码时两者无差别。" };
 				rows[PS_DEBUG]  = (UiRow){ "调试台", NULL,
 					"全屏日志页。出问题时\n拍下来最有用。\n拖动滚动,双击退出。" };
-				rows[PS_BACK]   = (UiRow){ "返回", NULL, "回到播放控制。\nB 键同样可以。" };
+				rows[PS_BACK]   = (UiRow){ "返回", NULL, backhelp };
 
 				/* 上屏直接写说明,**不压暗**。
 				 * 原来先铺一层半透明黑,结果说明文字画在它下面(z 更低)
@@ -3597,9 +3612,14 @@ static int player_play_inner(const char *url, const char *title) {
 					if (s_meta_aid && comment_count() == 0 && !comment_loading())
 						comment_load_async(s_meta_aid, 1);
 				}
-				/* 3D 的说明挪到「设置」子页去了:主覆盖层这行是常用键位,
-				 * 塞进只在开 3D 时才有意义的话会挤掉真正常用的信息。 */
-				ui_text(10, 204, UI_SHARP, UI_COL_DIM, "A 暂停  B 返回");
+				/* 底部按键提示跟随按键设置 */
+				{
+					char hint[96];
+					snprintf(hint, sizeof(hint), "%s 暂停  %s 返回  %s 同步",
+					         keymap_label(KM_PLAY), keymap_label(KM_BACK),
+					         keymap_label(KM_SYNC));
+					ui_text_clipped(10, 204, UI_SHARP, UI_COL_DIM, hint, 300);
+				}
 			}
 			ui_end();
 
