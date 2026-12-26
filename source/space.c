@@ -111,9 +111,17 @@ static void clamp_scroll(void) {
 	if (s_scroll_t > maxs) s_scroll_t = maxs;
 }
 
+static float sel_y(int sel) {
+	return (sel <= 0) ? 0.0f : comb_y(sel - 1);
+}
+
 static void ensure_sel_visible(void) {
-	if (s_sel < 0 || s_sel >= s_ncomb) return;
-	float y = comb_y(s_sel);
+	if (s_sel < 0 || s_sel > s_ncomb) return;
+	if (s_sel == 0) {
+		if (s_scroll_t > 0.0f) s_scroll_t = 0.0f;
+		return;
+	}
+	float y = sel_y(s_sel);
 	if (y < s_scroll_t) s_scroll_t = y;
 	else if (y + SP_ROW_H > s_scroll_t + 240.0f)
 		s_scroll_t = y + SP_ROW_H - 240.0f;
@@ -210,11 +218,11 @@ static bool load_page(int page, bool jump_to_videos) {
 		if (s_ncomb > 0) thumb_start(s_comb, s_ncomb);
 		else thumb_stop();
 		if (jump_to_videos) {
-			s_sel = (s_nvid > 0) ? s_nmp : (s_ncomb > 0 ? 0 : -1);
+			s_sel = (s_nvid > 0) ? (1 + s_nmp) : (s_ncomb > 0 ? 1 : 0);
 			s_scroll_t = (s_nvid > 0) ? vid_header_y() : 0;
 			clamp_scroll();
 			s_scroll = s_scroll_t;
-		} else if (s_sel < 0 && s_ncomb > 0) {
+		} else if (s_sel < 0) {
 			s_sel = 0;
 			s_scroll_t = 0;
 			clamp_scroll();
@@ -230,9 +238,9 @@ static bool load_page(int page, bool jump_to_videos) {
 	if (s_ncomb > 0) thumb_start(s_comb, s_ncomb);
 	else thumb_stop();
 	if (jump_to_videos) {
-		s_sel = (s_nvid > 0) ? s_nmp : (s_ncomb > 0 ? 0 : -1);
+		s_sel = (s_nvid > 0) ? (1 + s_nmp) : (s_ncomb > 0 ? 1 : 0);
 		s_scroll_t = vid_header_y();
-	} else if (s_sel < 0 && s_ncomb > 0) {
+	} else if (s_sel < 0) {
 		s_sel = 0;
 		s_scroll_t = 0;
 	}
@@ -323,8 +331,11 @@ static void draw_video_row(const BiliVideo *v, int comb_idx, float y, bool sel) 
 
 static void draw_space_card(float y0) {
 	if (y0 > 240.0f || y0 + s_card_h < 0.0f) return;
-	ui_rect_z(6, y0, 0.2f, 388, s_card_h, C2D_Color32(0x22, 0x22, 0x2C, 0xFF));
+	bool sel = (s_sel == 0);
+	ui_rect_z(6, y0, 0.2f, 388, s_card_h,
+	          sel ? UI_COL_SEL : C2D_Color32(0x22, 0x22, 0x2C, 0xFF));
 	ui_rect_z(6, y0, 0.25f, 388, 2, UI_COL_ACCENT);
+	if (sel) ui_rect_z(6, y0, 0.26f, 4, s_card_h, UI_COL_ACCENT);
 
 	const C2D_Image *av = thumb_avatar_get();
 	if (av) {
@@ -363,7 +374,7 @@ static void draw_space_top(void) {
 			ui_text(8, y + 4, UI_SHARP, UI_COL_DIM, "暂无代表作");
 	} else {
 		for (int i = 0; i < s_nmp; i++)
-			draw_video_row(&s_mp[i], i, base + mp_row_y(i), s_sel == i);
+			draw_video_row(&s_mp[i], i, base + mp_row_y(i), s_sel == i + 1);
 	}
 
 	float vy = base + vid_header_y();
@@ -376,7 +387,7 @@ static void draw_space_top(void) {
 	} else {
 		for (int i = 0; i < s_nvid; i++)
 			draw_video_row(&s_vid[i], s_nmp + i,
-			               base + vid_row_y(i), s_sel == s_nmp + i);
+			               base + vid_row_y(i), s_sel == s_nmp + 1 + i);
 	}
 	ui_unclip();
 }
@@ -521,17 +532,17 @@ int space_open(int64_t mid, const char *name_hint, BiliVideo *picked) {
 			if (keymap_held(KM_DOWN, kHeld)) { move = 1; last_step = now; }
 			else if (keymap_held(KM_UP, kHeld)) { move = -1; last_step = now; }
 		}
-		if (move && s_ncomb > 0) {
+		if (move) {
 			int ns = s_sel + move;
 			if (ns < 0) ns = 0;
-			if (ns >= s_ncomb) ns = s_ncomb - 1;
+			if (ns > s_ncomb) ns = s_ncomb;
 			s_sel = ns;
 			ensure_sel_visible();
 		}
 
 		if (keymap_pressed(KM_PLAY, kDown, kHeld) &&
-		    s_sel >= 0 && s_sel < s_ncomb) {
-			if (picked) *picked = s_comb[s_sel];
+		    s_sel > 0 && s_sel <= s_ncomb) {
+			if (picked) *picked = s_comb[s_sel - 1];
 			thumb_stop();
 			return 1;
 		}
