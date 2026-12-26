@@ -50,6 +50,7 @@ static int s_req_page = 1;
 static char s_card_lines[SP_CARD_MAX_LINES][256];
 static int s_card_nlines = 0;
 static float s_card_h = SP_CARD_MIN_H;
+static float s_card_line_h = SP_CARD_LINE_H;
 
 static volatile int s_job_done = 0;
 static volatile int s_job_ret = -1;
@@ -252,9 +253,11 @@ static int utf8_char_len(unsigned char c) {
 static void wrap_card_line(const char *text, int *line_idx) {
 	const char *p = text;
 	while (*p && *line_idx < SP_CARD_MAX_LINES) {
+		while (*p == '\n' || *p == '\r') p++;
+		if (!*p) break;
 		char buf[256];
 		size_t len = 0;
-		while (*p) {
+		while (*p && *p != '\n' && *p != '\r') {
 			int cl = utf8_char_len((unsigned char)*p);
 			if (len + (size_t)cl >= sizeof(buf)) break;
 			memcpy(buf + len, p, (size_t)cl);
@@ -266,7 +269,10 @@ static void wrap_card_line(const char *text, int *line_idx) {
 			len += (size_t)cl;
 			p += cl;
 		}
-		if (len == 0) break;
+		if (*p == '\n' || *p == '\r') p++;
+		while (len > 0 && (buf[len - 1] == ' ' || buf[len - 1] == '\t'))
+			buf[--len] = 0;
+		if (len == 0) continue;
 		snprintf(s_card_lines[*line_idx], sizeof(s_card_lines[0]), "%s", buf);
 		(*line_idx)++;
 	}
@@ -287,7 +293,9 @@ static void compute_card_layout(void) {
 		snprintf(line, sizeof(line), "签名: %s", s_user.sign);
 		wrap_card_line(line, &s_card_nlines);
 	}
-	float h = 42.0f + s_card_nlines * SP_CARD_LINE_H + 8.0f;
+	float th = ui_text_height(UI_SHARP);
+	s_card_line_h = (th > 14.0f ? th : 14.0f) + 3.0f;
+	float h = 46.0f + s_card_nlines * s_card_line_h + 8.0f;
 	s_card_h = h > SP_CARD_MIN_H ? h : SP_CARD_MIN_H;
 	clamp_scroll();
 }
@@ -335,7 +343,7 @@ static void draw_space_card(float y0) {
 	ui_text_clipped_z(80, y0 + 24, 0.4f, UI_SHARP, UI_COL_DIM, line, 304);
 
 	for (int i = 0; i < s_card_nlines; i++)
-		ui_text_clipped_z(80, y0 + 42 + i * SP_CARD_LINE_H, 0.4f, UI_SHARP,
+		ui_text_clipped_z(80, y0 + 46 + i * s_card_line_h, 0.4f, UI_SHARP,
 		                  UI_COL_DIM, s_card_lines[i], 304);
 }
 
@@ -469,6 +477,7 @@ int space_open(int64_t mid, const char *name_hint, BiliVideo *picked) {
 		s_toast_until = 0;
 		s_card_nlines = 0;
 		s_card_h = SP_CARD_MIN_H;
+		s_card_line_h = SP_CARD_LINE_H;
 	}
 
 	if (!s_loaded) {
