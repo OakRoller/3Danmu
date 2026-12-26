@@ -335,7 +335,6 @@ static void draw_space_card(float y0) {
 	ui_rect_z(6, y0, 0.2f, 388, s_card_h,
 	          sel ? UI_COL_SEL : C2D_Color32(0x22, 0x22, 0x2C, 0xFF));
 	ui_rect_z(6, y0, 0.25f, 388, 2, UI_COL_ACCENT);
-	if (sel) ui_rect_z(6, y0, 0.26f, 4, s_card_h, UI_COL_ACCENT);
 
 	const C2D_Image *av = thumb_avatar_get();
 	if (av) {
