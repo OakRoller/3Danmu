@@ -16,9 +16,11 @@
 #define SP_COMB_MAX (SP_MP_MAX + SP_VID_MAX)
 #define SP_HDR_H 24.0f
 #define SP_ROW_H 66.0f
-#define SP_CARD_H 82.0f
-#define SP_LIST_Y 88.0f
-#define SP_LIST_H (240.0f - SP_LIST_Y)
+#define SP_CARD_MIN_H 82.0f
+#define SP_CARD_GAP   6.0f
+#define SP_CARD_W     304.0f
+#define SP_CARD_LINE_H 18.0f
+#define SP_CARD_MAX_LINES 14
 
 static char s_toast[96] = "";
 static u64 s_toast_until = 0;
@@ -45,6 +47,9 @@ static int s_sel = -1;
 static float s_scroll = 0.0f, s_scroll_t = 0.0f;
 static char s_err[128] = "";
 static int s_req_page = 1;
+static char s_card_lines[SP_CARD_MAX_LINES][256];
+static int s_card_nlines = 0;
+static float s_card_h = SP_CARD_MIN_H;
 
 static volatile int s_job_done = 0;
 static volatile int s_job_ret = -1;
@@ -83,9 +88,11 @@ static void fmt_meta(const BiliVideo *v, char *out, size_t n) {
 }
 
 /* ---------- 布局 ---------- */
-static float mp_row_y(int i) { return SP_HDR_H + i * SP_ROW_H; }
+static float mp_header_y(void) { return s_card_h + SP_CARD_GAP; }
+static float mp_row_y(int i) { return mp_header_y() + SP_HDR_H + i * SP_ROW_H; }
 static float vid_header_y(void) {
-	return SP_HDR_H + (s_nmp > 0 ? s_nmp * SP_ROW_H : 30.0f);
+	return mp_header_y() + SP_HDR_H +
+	       (s_nmp > 0 ? s_nmp * SP_ROW_H : 30.0f);
 }
 static float vid_row_y(int i) { return vid_header_y() + SP_HDR_H + i * SP_ROW_H; }
 static float total_h(void) {
@@ -97,7 +104,7 @@ static float comb_y(int idx) {
 }
 
 static void clamp_scroll(void) {
-	float maxs = total_h() - SP_LIST_H;
+	float maxs = total_h() - 240.0f;
 	if (maxs < 0) maxs = 0;
 	if (s_scroll_t < 0) s_scroll_t = 0;
 	if (s_scroll_t > maxs) s_scroll_t = maxs;
@@ -107,8 +114,8 @@ static void ensure_sel_visible(void) {
 	if (s_sel < 0 || s_sel >= s_ncomb) return;
 	float y = comb_y(s_sel);
 	if (y < s_scroll_t) s_scroll_t = y;
-	else if (y + SP_ROW_H > s_scroll_t + SP_LIST_H)
-		s_scroll_t = y + SP_ROW_H - SP_LIST_H;
+	else if (y + SP_ROW_H > s_scroll_t + 240.0f)
+		s_scroll_t = y + SP_ROW_H - 240.0f;
 	clamp_scroll();
 }
 
@@ -234,8 +241,59 @@ static bool load_page(int page, bool jump_to_videos) {
 }
 
 /* ---------- 绘制 ---------- */
+static int utf8_char_len(unsigned char c) {
+	if (c < 0x80) return 1;
+	if ((c & 0xE0) == 0xC0) return 2;
+	if ((c & 0xF0) == 0xE0) return 3;
+	if ((c & 0xF8) == 0xF0) return 4;
+	return 1;
+}
+
+static void wrap_card_line(const char *text, int *line_idx) {
+	const char *p = text;
+	while (*p && *line_idx < SP_CARD_MAX_LINES) {
+		char buf[256];
+		size_t len = 0;
+		while (*p) {
+			int cl = utf8_char_len((unsigned char)*p);
+			if (len + (size_t)cl >= sizeof(buf)) break;
+			memcpy(buf + len, p, (size_t)cl);
+			buf[len + (size_t)cl] = 0;
+			if (ui_text_width(buf, UI_SHARP) > SP_CARD_W && len > 0) {
+				buf[len] = 0;
+				break;
+			}
+			len += (size_t)cl;
+			p += cl;
+		}
+		if (len == 0) break;
+		snprintf(s_card_lines[*line_idx], sizeof(s_card_lines[0]), "%s", buf);
+		(*line_idx)++;
+	}
+}
+
+static void compute_card_layout(void) {
+	s_card_nlines = 0;
+	char line[320];
+	if (s_user.birthday[0]) {
+		snprintf(line, sizeof(line), "生日: %s", s_user.birthday);
+		wrap_card_line(line, &s_card_nlines);
+	}
+	if (s_user.official[0]) {
+		snprintf(line, sizeof(line), "认证: %s", s_user.official);
+		wrap_card_line(line, &s_card_nlines);
+	}
+	if (s_user.sign[0]) {
+		snprintf(line, sizeof(line), "签名: %s", s_user.sign);
+		wrap_card_line(line, &s_card_nlines);
+	}
+	float h = 42.0f + s_card_nlines * SP_CARD_LINE_H + 8.0f;
+	s_card_h = h > SP_CARD_MIN_H ? h : SP_CARD_MIN_H;
+	clamp_scroll();
+}
+
 static void draw_video_row(const BiliVideo *v, int comb_idx, float y, bool sel) {
-	if (y > 240.0f || y + SP_ROW_H < SP_LIST_Y) return;
+	if (y > 240.0f || y + SP_ROW_H < 0.0f) return;
 	if (sel) {
 		ui_rect_z(0, y, 0.15f, 400, SP_ROW_H - 4, UI_COL_SEL);
 		ui_rect_z(0, y, 0.19f, 4, SP_ROW_H - 4, UI_COL_ACCENT);
@@ -255,57 +313,45 @@ static void draw_video_row(const BiliVideo *v, int comb_idx, float y, bool sel) 
 	ui_text_clipped(110, y + 42, UI_SHARP, UI_COL_DIM, meta, 286);
 }
 
-static void draw_space_card(void) {
-	ui_rect_z(6, 4, 0.2f, 388, 78, C2D_Color32(0x22, 0x22, 0x2C, 0xFF));
-	ui_rect_z(6, 4, 0.25f, 388, 2, UI_COL_ACCENT);
+static void draw_space_card(float y0) {
+	if (y0 > 240.0f || y0 + s_card_h < 0.0f) return;
+	ui_rect_z(6, y0, 0.2f, 388, s_card_h, C2D_Color32(0x22, 0x22, 0x2C, 0xFF));
+	ui_rect_z(6, y0, 0.25f, 388, 2, UI_COL_ACCENT);
 
 	const C2D_Image *av = thumb_avatar_get();
 	if (av) {
-		C2D_DrawImageAt(*av, 10, 10, 0.3f, NULL, 1.0f, 1.0f);
+		C2D_DrawImageAt(*av, 10, y0 + 10, 0.3f, NULL, 1.0f, 1.0f);
 	} else {
-		ui_rect_z(10, 10, 0.28f, 64, 64, UI_COL_SEL);
-		ui_text_z(32, 32, 0.4f, UI_SHARP, UI_COL_DIM, "头像");
+		ui_rect_z(10, y0 + 10, 0.28f, 64, 64, UI_COL_SEL);
+		ui_text_z(32, y0 + 32, 0.4f, UI_SHARP, UI_COL_DIM, "头像");
 	}
 
-	ui_text_clipped_z(80, 6, 0.4f, UI_SHARP, UI_COL_WHITE,
+	ui_text_clipped_z(80, y0 + 6, 0.4f, UI_SHARP, UI_COL_WHITE,
 	                  s_user.name[0] ? s_user.name : "未知UP主", 304);
 
 	char line[160], idbuf[32];
 	fmt_i64(s_user.mid, idbuf, sizeof(idbuf));
 	snprintf(line, sizeof(line), "UID: %s  Lv.%d", idbuf, s_user.level);
-	ui_text_clipped_z(80, 24, 0.4f, UI_SHARP, UI_COL_DIM, line, 304);
+	ui_text_clipped_z(80, y0 + 24, 0.4f, UI_SHARP, UI_COL_DIM, line, 304);
 
-	float ly = 42.0f;
-	if (s_user.birthday[0]) {
-		snprintf(line, sizeof(line), "生日: %s", s_user.birthday);
-		ui_text_clipped_z(80, ly, 0.4f, UI_SHARP, UI_COL_DIM, line, 304);
-		ly += 18.0f;
-	}
-	if (s_user.sign[0] && ly < 66.0f) {
-		snprintf(line, sizeof(line), "签名: %s", s_user.sign);
-		ui_text_clipped_z(80, ly, 0.4f, UI_SHARP, UI_COL_DIM, line, 304);
-		ly += 18.0f;
-	}
-	if (s_user.official[0] && ly < 66.0f) {
-		snprintf(line, sizeof(line), "认证: %s", s_user.official);
-		ui_text_clipped_z(80, ly, 0.4f, UI_SHARP, UI_COL_ACCENT, line, 304);
-	}
+	for (int i = 0; i < s_card_nlines; i++)
+		ui_text_clipped_z(80, y0 + 42 + i * SP_CARD_LINE_H, 0.4f, UI_SHARP,
+		                  UI_COL_DIM, s_card_lines[i], 304);
 }
 
 static void draw_space_top(void) {
 	ui_begin();
 	thumb_new_frame(1);
-	draw_space_card();
+	ui_clip(0, 0, 400, 240);
+	float base = -s_scroll;
+	draw_space_card(base);
 
-	ui_clip(0, SP_LIST_Y, 400, SP_LIST_H);
-	float base = SP_LIST_Y - s_scroll;
-
-	float hy = base;
-	if (hy < 240.0f && hy + SP_HDR_H > SP_LIST_Y)
+	float hy = base + mp_header_y();
+	if (hy < 240.0f && hy + SP_HDR_H > 0.0f)
 		ui_text(8, hy + 4, UI_SHARP, UI_COL_ACCENT, "代表作");
 	if (s_nmp == 0) {
-		float y = base + SP_HDR_H;
-		if (y < 240.0f && y + 30.0f > SP_LIST_Y)
+		float y = base + mp_header_y() + SP_HDR_H;
+		if (y < 240.0f && y + 30.0f > 0.0f)
 			ui_text(8, y + 4, UI_SHARP, UI_COL_DIM, "暂无代表作");
 	} else {
 		for (int i = 0; i < s_nmp; i++)
@@ -313,11 +359,11 @@ static void draw_space_top(void) {
 	}
 
 	float vy = base + vid_header_y();
-	if (vy < 240.0f && vy + SP_HDR_H > SP_LIST_Y)
+	if (vy < 240.0f && vy + SP_HDR_H > 0.0f)
 		ui_text(8, vy + 4, UI_SHARP, UI_COL_ACCENT, "视频");
 	if (s_nvid == 0) {
 		float y = base + vid_header_y() + SP_HDR_H;
-		if (y < 240.0f && y + 30.0f > SP_LIST_Y)
+		if (y < 240.0f && y + 30.0f > 0.0f)
 			ui_text(8, y + 4, UI_SHARP, UI_COL_DIM, "暂无视频");
 	} else {
 		for (int i = 0; i < s_nvid; i++)
@@ -421,6 +467,8 @@ int space_open(int64_t mid, const char *name_hint, BiliVideo *picked) {
 		s_err[0] = 0;
 		s_toast[0] = 0;
 		s_toast_until = 0;
+		s_card_nlines = 0;
+		s_card_h = SP_CARD_MIN_H;
 	}
 
 	if (!s_loaded) {
@@ -431,6 +479,7 @@ int space_open(int64_t mid, const char *name_hint, BiliVideo *picked) {
 			snprintf(s_err, sizeof(s_err), "用户信息加载失败:%s",
 			         bili_last_error());
 		}
+		compute_card_layout();
 		s_loaded = true;
 		load_page(1, false);
 	} else if (s_ncomb > 0) {
@@ -477,6 +526,13 @@ int space_open(int64_t mid, const char *name_hint, BiliVideo *picked) {
 			thumb_stop();
 			return 1;
 		}
+
+		/* 左摇杆:像推荐页一样平滑滚动,不改变选中项 */
+		circlePosition cp;
+		hidCircleRead(&cp);
+		if (cp.dy > 24 || cp.dy < -24)
+			s_scroll_t -= (float)cp.dy * 0.055f;
+		clamp_scroll();
 
 		s_scroll += (s_scroll_t - s_scroll) * 0.35f;
 		if (s_scroll - s_scroll_t < 0.5f && s_scroll_t - s_scroll < 0.5f)
