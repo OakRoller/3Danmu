@@ -1541,6 +1541,9 @@ int bili_space_info(int64_t mid, BiliUserInfo *out) {
 			json_get_str(j, -1, "data.official.title", out->official, sizeof(out->official));
 			int64_t lv = 0;
 			if (json_get_int(j, -1, "data.level", &lv)) out->level = (int)lv;
+			char isf[8] = {0};
+			if (json_get_str(j, -1, "data.is_followed", isf, sizeof(isf)))
+				out->followed = (!strcmp(isf, "true") || !strcmp(isf, "1"));
 			fix_pic_url(out->face, sizeof(out->face));
 			json_free(j);
 			free(body);
@@ -1671,6 +1674,57 @@ int bili_space_videos(int64_t mid, int page, BiliVideo *out, int max,
 	json_free(j);
 	free(body);
 	return 0;
+}
+
+int bili_follow(int64_t mid, bool follow) {
+	if (!s_logged_in) {
+		snprintf(s_last_err, sizeof(s_last_err), "未登录");
+		return -1;
+	}
+	const char *csrf = net_get_cookie("bili_jct");
+	if (!csrf || !csrf[0]) {
+		snprintf(s_last_err, sizeof(s_last_err),
+		         "缺少 bili_jct,见 README");
+		return -1;
+	}
+	char midstr[24];
+	i64_to_str(mid, midstr);
+	const char *keys[] = { "fid", "act", "re_src", "csrf" };
+	const char *vals[] = { midstr, follow ? "1" : "2", "11", csrf };
+	HttpResponse res;
+	if (net_post_fields("https://api.bilibili.com/x/relation/modify",
+	                    keys, vals, 4, &res) != 0) {
+		snprintf(s_last_err, sizeof(s_last_err), "网络失败 step%d",
+		         g_net_last_step);
+		return -1;
+	}
+	int rc = -1;
+	if (res.status != 200) {
+		snprintf(s_last_err, sizeof(s_last_err), "HTTP %d", res.status);
+	} else if (!res.data) {
+		snprintf(s_last_err, sizeof(s_last_err), "空响应");
+	} else {
+		Json *j = json_parse(res.data, res.len);
+		if (!j) {
+			snprintf(s_last_err, sizeof(s_last_err), "响应解析失败");
+		} else {
+			int64_t code = -1;
+			json_get_int(j, -1, "code", &code);
+			if (code == 0) {
+				rc = 0;
+			} else {
+				char m[80] = {0};
+				json_get_str(j, -1, "message", m, sizeof(m));
+				snprintf(s_last_err, sizeof(s_last_err), "%ld %s",
+				         (long)code, m[0] ? m : "(无描述)");
+			}
+			json_free(j);
+		}
+	}
+	net_response_free(&res);
+	printf(rc == 0 ? "follow %s ok\n" : "follow %s FAILED\n",
+	       follow ? "on" : "off");
+	return rc;
 }
 
 int bili_video_owner(const char *bvid, int64_t *mid, char *name, size_t namelen) {

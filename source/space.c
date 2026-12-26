@@ -16,6 +16,20 @@
 #define SP_COMB_MAX (SP_MP_MAX + SP_VID_MAX)
 #define SP_HDR_H 24.0f
 #define SP_ROW_H 66.0f
+#define SP_CARD_H 82.0f
+#define SP_LIST_Y 88.0f
+#define SP_LIST_H (240.0f - SP_LIST_Y)
+
+static char s_toast[96] = "";
+static u64 s_toast_until = 0;
+static bool (*s_login_cb)(void) = NULL;
+
+void space_set_login_cb(bool (*cb)(void)) { s_login_cb = cb; }
+
+static void set_toast(const char *msg) {
+	snprintf(s_toast, sizeof(s_toast), "%s", msg ? msg : "");
+	s_toast_until = osGetTime() + 2500;
+}
 
 static int64_t s_mid = 0;
 static char s_name_hint[64] = "";
@@ -86,7 +100,7 @@ static float comb_y(int idx) {
 }
 
 static void clamp_scroll(void) {
-	float maxs = total_h() - 240.0f;
+	float maxs = total_h() - SP_LIST_H;
 	if (maxs < 0) maxs = 0;
 	if (s_scroll_t < 0) s_scroll_t = 0;
 	if (s_scroll_t > maxs) s_scroll_t = maxs;
@@ -96,8 +110,8 @@ static void ensure_sel_visible(void) {
 	if (s_sel < 0 || s_sel >= s_ncomb) return;
 	float y = comb_y(s_sel);
 	if (y < s_scroll_t) s_scroll_t = y;
-	else if (y + SP_ROW_H > s_scroll_t + 240.0f)
-		s_scroll_t = y + SP_ROW_H - 240.0f;
+	else if (y + SP_ROW_H > s_scroll_t + SP_LIST_H)
+		s_scroll_t = y + SP_ROW_H - SP_LIST_H;
 	clamp_scroll();
 }
 
@@ -208,7 +222,7 @@ static bool load_page(int page, bool jump_to_videos) {
 
 /* ---------- 绘制 ---------- */
 static void draw_video_row(const BiliVideo *v, int comb_idx, float y, bool sel) {
-	if (y > 240.0f || y + SP_ROW_H < 0.0f) return;
+	if (y > 240.0f || y + SP_ROW_H < SP_LIST_Y) return;
 	if (sel) ui_rect_z(0, y, 0.15f, 400, SP_ROW_H - 4, UI_COL_SEL);
 	const C2D_Image *im = thumb_get(comb_idx);
 	if (im) {
@@ -225,110 +239,147 @@ static void draw_video_row(const BiliVideo *v, int comb_idx, float y, bool sel) 
 	ui_text_clipped(110, y + 42, UI_SHARP, UI_COL_DIM, meta, 286);
 }
 
+static void draw_space_card(void) {
+	ui_rect_z(6, 4, 0.2f, 388, 78, C2D_Color32(0x22, 0x22, 0x2C, 0xFF));
+	ui_rect_z(6, 4, 0.25f, 388, 2, UI_COL_ACCENT);
+
+	const C2D_Image *av = thumb_avatar_get();
+	if (av) {
+		C2D_DrawImageAt(*av, 10, 10, 0.3f, NULL, 1.0f, 1.0f);
+	} else {
+		ui_rect_z(10, 10, 0.28f, 64, 64, UI_COL_SEL);
+		ui_text_z(32, 32, 0.4f, UI_SHARP, UI_COL_DIM, "头像");
+	}
+
+	ui_text_clipped_z(80, 6, 0.4f, UI_SHARP, UI_COL_WHITE,
+	                  s_user.name[0] ? s_user.name : "未知UP主", 304);
+
+	char line[160], idbuf[32];
+	fmt_i64(s_user.mid, idbuf, sizeof(idbuf));
+	snprintf(line, sizeof(line), "UID: %s  Lv.%d", idbuf, s_user.level);
+	ui_text_clipped_z(80, 24, 0.4f, UI_SHARP, UI_COL_DIM, line, 304);
+
+	float ly = 42.0f;
+	if (s_user.birthday[0]) {
+		snprintf(line, sizeof(line), "生日: %s", s_user.birthday);
+		ui_text_clipped_z(80, ly, 0.4f, UI_SHARP, UI_COL_DIM, line, 304);
+		ly += 18.0f;
+	}
+	if (s_user.sign[0] && ly < 66.0f) {
+		snprintf(line, sizeof(line), "签名: %s", s_user.sign);
+		ui_text_clipped_z(80, ly, 0.4f, UI_SHARP, UI_COL_DIM, line, 304);
+		ly += 18.0f;
+	}
+	if (s_user.official[0] && ly < 66.0f) {
+		snprintf(line, sizeof(line), "认证: %s", s_user.official);
+		ui_text_clipped_z(80, ly, 0.4f, UI_SHARP, UI_COL_ACCENT, line, 304);
+	}
+}
+
 static void draw_space_top(void) {
 	ui_begin();
 	thumb_new_frame(1);
-	ui_clip(0, 0, 400, 240);
+	draw_space_card();
 
-	float hy = -s_scroll;
-	if (hy < 240.0f && hy + SP_HDR_H > 0.0f)
+	ui_clip(0, SP_LIST_Y, 400, SP_LIST_H);
+	float base = SP_LIST_Y - s_scroll;
+
+	float hy = base;
+	if (hy < 240.0f && hy + SP_HDR_H > SP_LIST_Y)
 		ui_text(8, hy + 4, UI_SHARP, UI_COL_ACCENT, "代表作");
 	if (s_nmp == 0) {
-		float y = SP_HDR_H - s_scroll;
-		if (y < 240.0f && y + 30.0f > 0.0f)
+		float y = base + SP_HDR_H;
+		if (y < 240.0f && y + 30.0f > SP_LIST_Y)
 			ui_text(8, y + 4, UI_SHARP, UI_COL_DIM, "暂无代表作");
 	} else {
-		for (int i = 0; i < s_nmp; i++) {
-			float y = mp_row_y(i) - s_scroll;
-			draw_video_row(&s_mp[i], i, y, s_sel == i);
-		}
+		for (int i = 0; i < s_nmp; i++)
+			draw_video_row(&s_mp[i], i, base + mp_row_y(i), s_sel == i);
 	}
 
-	float vy = vid_header_y() - s_scroll;
-	if (vy < 240.0f && vy + SP_HDR_H > 0.0f)
+	float vy = base + vid_header_y();
+	if (vy < 240.0f && vy + SP_HDR_H > SP_LIST_Y)
 		ui_text(8, vy + 4, UI_SHARP, UI_COL_ACCENT, "视频");
 	if (s_nvid == 0) {
-		float y = vid_header_y() + SP_HDR_H - s_scroll;
-		if (y < 240.0f && y + 30.0f > 0.0f)
+		float y = base + vid_header_y() + SP_HDR_H;
+		if (y < 240.0f && y + 30.0f > SP_LIST_Y)
 			ui_text(8, y + 4, UI_SHARP, UI_COL_DIM, "暂无视频");
 	} else {
-		for (int i = 0; i < s_nvid; i++) {
-			float y = vid_row_y(i) - s_scroll;
-			draw_video_row(&s_vid[i], s_nmp + i, y,
-			               s_sel == s_nmp + i);
-		}
+		for (int i = 0; i < s_nvid; i++)
+			draw_video_row(&s_vid[i], s_nmp + i,
+			               base + vid_row_y(i), s_sel == s_nmp + i);
 	}
 	ui_unclip();
 }
 
-static void draw_space_bottom(bool touched, float tx, float ty,
-                              int *want_prev, int *want_next, int *want_back) {
-	ui_begin_bottom();
-	const C2D_Image *av = thumb_avatar_get();
-	if (av) {
-		C2D_DrawImageAt(*av, 8, 8, 0.2f, NULL, 1.0f, 1.0f);
-	} else {
-		ui_rect(8, 8, 64, 64, UI_COL_SEL);
-		ui_text(30, 30, UI_SHARP, UI_COL_DIM, "头像");
+static bool draw_follow_button(bool followed, bool touched, float tx, float ty) {
+	const float x = 10.0f, y = 164.0f, w = 145.0f, h = 38.0f;
+	bool hit = touched && tx >= x && tx < x + w && ty >= y && ty < y + h;
+	uint32_t bg = followed ? C2D_Color32(0x88, 0x88, 0x90, 0xFF)
+	                       : UI_COL_ACCENT;
+	uint32_t fg = followed ? UI_COL_BLACK : UI_COL_WHITE;
+	ui_rect(x, y, w, h, bg);
+	if (hit) {
+		ui_rect(x, y, w, 2, UI_COL_WHITE);
+		ui_rect(x, y + h - 2, w, 2, UI_COL_WHITE);
+		ui_rect(x, y, 2, h, UI_COL_WHITE);
+		ui_rect(x + w - 2, y, 2, h, UI_COL_WHITE);
 	}
+	ui_rect(x, y + h - 2, w, 2, C2D_Color32(0, 0, 0, 0x60));
+	const char *label = followed ? "取消关注" : "关注";
+	float tw = ui_text_width(label, UI_SHARP);
+	float th = ui_text_height(UI_SHARP);
+	ui_text(x + (w - tw) / 2.0f, y + (h - th) / 2.0f, UI_SHARP, fg, label);
+	return hit;
+}
 
-	ui_text_clipped(80, 6, UI_SHARP, UI_COL_WHITE,
-	                s_user.name[0] ? s_user.name : "未知UP主", 232);
-
-	char line[160], a[32], b[32], idbuf[32];
-	fmt_i64(s_user.mid, idbuf, sizeof(idbuf));
-	snprintf(line, sizeof(line), "UID: %s  Lv.%d", idbuf, s_user.level);
-	ui_text_clipped(80, 24, UI_SHARP, UI_COL_DIM, line, 232);
-
-	snprintf(line, sizeof(line), "生日: %s",
-	         s_user.birthday[0] ? s_user.birthday : "未公开");
-	ui_text_clipped(80, 42, UI_SHARP, UI_COL_DIM, line, 232);
+static void draw_space_bottom(bool touched, float tx, float ty,
+                              int *want_follow, int *want_back) {
+	ui_begin_bottom();
+	char line[160], a[32], b[32];
 
 	fmt_count(s_user.following, a, sizeof(a));
 	fmt_count(s_user.follower, b, sizeof(b));
-	snprintf(line, sizeof(line), "关注: %s   粉丝: %s", a, b);
-	ui_text_clipped(80, 60, UI_SHARP, UI_COL_TEXT, line, 232);
+	snprintf(line, sizeof(line), "关注数: %s   粉丝数: %s", a, b);
+	ui_text_clipped(8, 18, UI_SHARP, UI_COL_TEXT, line, 304);
 
 	fmt_count(s_user.views, a, sizeof(a));
 	fmt_count(s_user.likes, b, sizeof(b));
-	snprintf(line, sizeof(line), "播放: %s   获赞: %s", a, b);
-	ui_text_clipped(80, 78, UI_SHARP, UI_COL_TEXT, line, 232);
-
-	if (s_user.official[0]) {
-		snprintf(line, sizeof(line), "认证: %s", s_user.official);
-		ui_text_clipped(8, 98, UI_SHARP, UI_COL_ACCENT, line, 304);
-	}
-	if (s_user.sign[0]) {
-		snprintf(line, sizeof(line), "签名: %s", s_user.sign);
-		ui_text_clipped(8, 116, UI_SHARP, UI_COL_DIM, line, 304);
-	}
+	snprintf(line, sizeof(line), "播放数: %s   获赞数: %s", a, b);
+	ui_text_clipped(8, 44, UI_SHARP, UI_COL_TEXT, line, 304);
 
 	if (s_err[0]) {
-		ui_text_clipped(8, 138, UI_SHARP, UI_COL_ACCENT, s_err, 304);
+		ui_text_clipped(8, 78, UI_SHARP, UI_COL_ACCENT, s_err, 304);
 	} else {
 		if (s_total > 0)
 			snprintf(line, sizeof(line), "视频 第 %d 页 / 共 %d 个",
 			         s_page, s_total);
 		else
 			snprintf(line, sizeof(line), "视频 第 %d 页", s_page);
-		ui_text_clipped(8, 138, UI_SHARP, UI_COL_DIM, line, 304);
+		ui_text_clipped(8, 78, UI_SHARP, UI_COL_DIM, line, 304);
 	}
 
-	if (ui_button(10, 164, 96, 38, "上一页", UI_COL_SEL,
-	              touched, tx, ty) && s_page > 1)
-		*want_prev = 1;
-	if (ui_button(112, 164, 96, 38, "下一页", UI_COL_SEL,
-	              touched, tx, ty) && s_has_more)
-		*want_next = 1;
-	if (ui_button(214, 164, 96, 38, "返回", UI_COL_SEL,
+	if (s_toast[0] && osGetTime() < s_toast_until) {
+		float tw = ui_text_width(s_toast, UI_SHARP);
+		if (tw > 280.0f) tw = 280.0f;
+		float bx = 160.0f - tw / 2.0f;
+		ui_rect_z(bx - 10, 108, 0.6f, tw + 20, 28,
+		          C2D_Color32(0, 0, 0, 0xD0));
+		ui_text_clipped_z(bx, 112, 0.7f, UI_SHARP, UI_COL_WHITE,
+		                  s_toast, 280.0f);
+	}
+
+	if (draw_follow_button(s_user.followed, touched, tx, ty))
+		*want_follow = 1;
+	if (ui_button(165, 164, 145, 38, "返回", UI_COL_SEL,
 	              touched, tx, ty))
 		*want_back = 1;
 
 	char hint[96];
-	snprintf(hint, sizeof(hint), "%s/%s选择  %s播放  %s返回",
+	snprintf(hint, sizeof(hint), "%s/%s翻页  %s/%s选择  %s播放",
+	         keymap_label(KM_PREV), keymap_label(KM_NEXT),
 	         keymap_label(KM_UP), keymap_label(KM_DOWN),
-	         keymap_label(KM_PLAY), keymap_label(KM_BACK));
-	ui_text_clipped(8, 214, UI_SHARP, UI_COL_DIM, hint, 304);
+	         keymap_label(KM_PLAY));
+	ui_text_clipped(8, 210, UI_SHARP, UI_COL_DIM, hint, 304);
 }
 
 /* ---------- 对外 ---------- */
@@ -352,6 +403,8 @@ int space_open(int64_t mid, const char *name_hint, BiliVideo *picked) {
 		s_sel = -1;
 		s_scroll = s_scroll_t = 0.0f;
 		s_err[0] = 0;
+		s_toast[0] = 0;
+		s_toast_until = 0;
 	}
 
 	if (!s_loaded) {
@@ -411,18 +464,36 @@ int space_open(int64_t mid, const char *name_hint, BiliVideo *picked) {
 		if (s_scroll - s_scroll_t < 0.5f && s_scroll_t - s_scroll < 0.5f)
 			s_scroll = s_scroll_t;
 
-		int want_prev = 0, want_next = 0, want_back = 0;
+		int want_follow = 0, want_back = 0;
 		draw_space_top();
-		draw_space_bottom(touched, tp.px, tp.py,
-		                  &want_prev, &want_next, &want_back);
+		draw_space_bottom(touched, tp.px, tp.py, &want_follow, &want_back);
 		ui_end();
 
 		if (want_back) { thumb_stop(); return 0; }
-		if (want_prev || (keymap_pressed(KM_PREV, kDown, kHeld) && s_page > 1)) {
-			if (s_page > 1) load_page(s_page - 1, true);
-		} else if (want_next || keymap_pressed(KM_NEXT, kDown, kHeld)) {
-			if (s_has_more) load_page(s_page + 1, true);
+		if (want_follow) {
+			bool proceed = bili_logged_in();
+			if (!proceed && s_login_cb) proceed = s_login_cb();
+			if (!proceed) {
+				set_toast("请先登录");
+			} else {
+				bool want = !s_user.followed;
+				if (bili_follow(s_mid, want) == 0) {
+					if (s_user.follower >= 0)
+						s_user.follower += want ? 1 : -1;
+					s_user.followed = want;
+					set_toast(want ? "关注成功" : "已取消关注");
+				} else {
+					char msg[96];
+					snprintf(msg, sizeof(msg), "操作失败:%s",
+					         bili_last_error());
+					set_toast(msg);
+				}
+			}
 		}
+		if (keymap_pressed(KM_PREV, kDown, kHeld) && s_page > 1)
+			load_page(s_page - 1, true);
+		else if (keymap_pressed(KM_NEXT, kDown, kHeld) && s_has_more)
+			load_page(s_page + 1, true);
 		if (net_is_shutting_down() || aptShouldClose()) break;
 	}
 	thumb_stop();

@@ -64,6 +64,7 @@ typedef struct {
 	int64_t follower;
 	int64_t views;
 	int64_t likes;
+	bool followed;       /* 当前账号是否已关注(未登录恒为 false) */
 } BiliUserInfo;
 
 int bili_space_info(int64_t mid, BiliUserInfo *out);
@@ -74,6 +75,8 @@ int bili_space_videos(int64_t mid, int page, BiliVideo *out, int max,
                       int *count, int *total);
 /* 按 bvid 补查 UP 主 mid/昵称(列表没带 mid 时兜底) */
 int bili_video_owner(const char *bvid, int64_t *mid, char *name, size_t namelen);
+/* 关注 / 取消关注(需登录 + bili_jct)。follow=true 关注,false 取消 */
+int bili_follow(int64_t mid, bool follow);
 
 /* 热门视频列表。page 从 1 开始。返回 0 成功,*count 输出条数 */
 int bili_popular(int page, BiliVideo *out, int max, int *count);
