@@ -411,15 +411,14 @@ static void draw_bottom_list(bool touched, float tx, float ty, ListActions *act)
 			/* 空闲时兼作按键说明(别再单画一行,会和条重叠——踩过) */
 			char hint[128];
 			if (s_count)
-				snprintf(hint, sizeof(hint),
-				         "%s播放 %s搜索 切换频道 %s/%s %s/%s翻页",
+				snprintf(hint, sizeof(hint), "%s播放 %s搜索 %s/%s换频道 %s/%s翻页",
 				         keymap_label(KM_PLAY), keymap_label(KM_SEARCH),
 				         keymap_label(KM_CH_PREV), keymap_label(KM_CH_NEXT),
 				         keymap_label(KM_PREV), keymap_label(KM_NEXT));
 			else
 				snprintf(hint, sizeof(hint), "等待加载(%s 重试)",
 				         keymap_label(KM_PLAY));
-			ui_text_clipped_z(12, 210, 0.55f, UI_SHARP, UI_COL_DIM, hint, 296);
+			ui_text_z(18, 210, 0.55f, UI_SHARP, UI_COL_DIM, hint);
 		}
 	}
 	/* 搜索/翻页没有按钮:Y 搜索、L/R 翻页(状态条有提示)。
