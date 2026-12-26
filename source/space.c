@@ -149,7 +149,7 @@ static int run_job(int kind, const char *msg) {
 	static const int cores[] = { 2, 3, -2 };
 	for (int i = 0; i < 3 && !th; i++)
 		th = threadCreate(space_job_thread, (void *)(intptr_t)kind,
-		                  48 * 1024, 0x31, cores[i], false);
+		                  128 * 1024, 0x31, cores[i], false);
 	if (!th) {
 		space_job_thread((void *)(intptr_t)kind);
 		return s_job_ret;
