@@ -18,6 +18,7 @@
 #include "net.h"
 #include "bili.h"
 #include "player.h"
+#include "space.h"
 #include "thread_util.h"
 #include "danmaku.h"
 #include "ime.h"
@@ -75,6 +76,8 @@ static int  s_page = 1;
 static int  s_page_end = 0;
 static ListMode s_mode = MODE_RECOMMEND;   /* 默认进推荐(和官方 App 一致) */
 static int s_pending_mode = -1;   /* 登录界面里点了频道:退出后切过去 */
+static int64_t s_space_mid = 0;   /* 播放页点了 UP 主后待进入的空间 */
+static char s_space_name_hint[64] = "";
 static int s_hl_mode = -1;        /* 高亮覆盖:点击后立刻亮新的(-1=跟随 s_mode) */
 static char s_keyword[128] = {0};
 static char s_status[192] = "";
@@ -983,6 +986,7 @@ static void play_stream(BiliVideo *v, int64_t cid, const char *disp_title) {
 		return;
 	}
 	player_set_meta(v->aid, cid, v->bvid);
+	player_set_up(v->mid, v->author);
 	/* 【每次开播都从存档重读弹幕开关】播放页里也能开关弹幕,而那个改动
 	 * 落在 player.c 的静态变量上,main.c 的 g_danmaku 并不知道。
 	 * 不重读的话,这里会拿一个过期的值把用户刚才的选择覆盖掉。
@@ -990,7 +994,16 @@ static void play_stream(BiliVideo *v, int64_t cid, const char *disp_title) {
 	g_danmaku = settings_get("danmaku", g_danmaku ? 1 : 0) != 0;
 	player_set_prefs(g_danmaku, g_force_sw, used_qn);
 	s_busy[0] = 0;
+	s_space_mid = 0;
 	player_play(url, disp_title);
+	{
+		int64_t sm = player_take_space_mid();
+		if (sm > 0) {
+			s_space_mid = sm;
+			snprintf(s_space_name_hint, sizeof(s_space_name_hint), "%s",
+			         v->author ? v->author : "");
+		}
+	}
 	/* 【回列表前把状态条擦掉】播放器开流时借 busy_frame 写过「连接中」
 	 * 「载入视频」,那几个字一直留在 s_busy 里 —— 播放期间被视频盖着看
 	 * 不见,退出来才露出来,于是列表底下挂着一句早就做完的事。
@@ -1002,9 +1015,8 @@ static void play_stream(BiliVideo *v, int64_t cid, const char *disp_title) {
 	sub_free();
 }
 
-static void play_selected(void) {
-	if (s_sel >= s_count) return;
-	BiliVideo *v = &s_list[s_sel];
+static void play_video_item(BiliVideo *v, bool from_list) {
+	if (!v) return;
 
 	/* 第一件事:停掉封面下载线程。
 	 * 它们是唯一绕过 net 串行锁的请求(net_get_img),留着的话
@@ -1028,6 +1040,14 @@ static void play_selected(void) {
 			set_status(msg, "get cid failed (see console)");
 			snprintf(s_busy, sizeof(s_busy), "%s", msg);  /* 状态条留原因 */
 			return;
+		}
+	}
+	if (!v->mid) {
+		int64_t om = 0;
+		char on[64] = {0};
+		if (bili_video_owner(v->bvid, &om, on, sizeof(on)) == 0) {
+			v->mid = om;
+			if (on[0]) snprintf(v->author, sizeof(v->author), "%s", on);
 		}
 	}
 	/* ---- 分 P ----
@@ -1073,6 +1093,7 @@ static void play_selected(void) {
 				         s_pages[cur].page, v->title);
 			player_set_pages(s_pg_labelp, s_pg_dur, s_npages, cur);
 			play_stream(v, s_pages[cur].cid, t);
+			if (s_space_mid) break;
 			/* 【只有在选集里挑了才继续】按 B 退出播放器是「我看完了」,
 			 * 不是「我要挑下一集」—— 以前播完无条件弹选集页,
 			 * 想走的人得按两次 B。 */
@@ -1101,8 +1122,33 @@ static void play_selected(void) {
 	/* 【系统正在关我们时别再启动封面下载】否则刚被掐掉的两个 loader 线程
 	 * 立刻又被拉起来,接着 thumb_exit 还得把它们收一遍 —— 白白拖长
 	 * "Closing software"。 */
-	if (s_count > 0 && !net_is_shutting_down()) thumb_start(s_list, s_count);
+	if (from_list && s_count > 0 && !s_space_mid && !net_is_shutting_down())
+		thumb_start(s_list, s_count);
 	ui_trace_sync("exit-path: play_video done");
+}
+
+static void play_selected(void) {
+	if (s_sel >= s_count) return;
+	play_video_item(&s_list[s_sel], true);
+}
+
+/* 从播放页进入个人空间;在空间里选中视频后继续播放,
+ * 播放结束再回到同一个空间(缓存复用,不重新请求资料)。 */
+static void space_flow(int64_t mid) {
+	BiliVideo pick;
+	for (;;) {
+		if (net_is_shutting_down() || aptShouldClose()) break;
+		int r = space_open(mid, s_space_name_hint, &pick);
+		if (r != 1) break;
+		play_video_item(&pick, false);
+		if (s_space_mid > 0) {
+			mid = s_space_mid;
+			s_space_mid = 0;
+			continue;
+		}
+		if (net_is_shutting_down() || aptShouldClose()) break;
+	}
+	if (s_count > 0 && !net_is_shutting_down()) thumb_start(s_list, s_count);
 }
 
 /* APT 事件回调(HOME/睡眠/退出)。只做置标志这类轻活,别在回调里干重活 */
@@ -1354,6 +1400,11 @@ int main(void) {
 				load_list();
 			} else {
 				play_selected();
+				if (s_space_mid) {
+					int64_t smid = s_space_mid;
+					s_space_mid = 0;
+					space_flow(smid);
+				}
 				/* 【播放中 HOME→X 卡死的最后一块】播放器是从主循环这一格
 				 * 里调进去的。被系统关闭时,播放器自己退得很干净(实测
 				 * 全链路 150ms),但返回后**本轮循环还剩大半格没走完** ——

@@ -13,6 +13,7 @@ typedef struct {
 	int64_t cid;       /* 0 = 未知(搜索结果需再查 view 接口) */
 	char    pic[192];  /* 封面图 URL(可能为空) */
 	int64_t aid;       /* av 号(发弹幕要用,0 = 未知) */
+	int64_t mid;       /* UP 主 mid(0 = 未知) */
 	int     duration;  /* 秒,0 = 未知 */
 	int64_t views;     /* -1 = 未知 */
 	/* 分 P 数。0 = 未知(接口没给),1 = 确定只有一 P。
@@ -49,6 +50,30 @@ bool bili_logged_in(void);
 const char *bili_last_error(void);
 /* 已登录用户名(未登录返回 NULL) */
 const char *bili_username(void);
+
+/* UP 主空间信息(头像/资料/统计)。返回 0 表示至少拿到了基本信息 */
+typedef struct {
+	int64_t mid;
+	char name[64];
+	char face[256];
+	char sign[256];
+	char birthday[16];   /* MM-DD,空 = 未公开 */
+	char official[128];  /* 认证信息,空 = 无 */
+	int level;
+	int64_t following;   /* -1 = 未知 */
+	int64_t follower;
+	int64_t views;
+	int64_t likes;
+} BiliUserInfo;
+
+int bili_space_info(int64_t mid, BiliUserInfo *out);
+/* 代表作(最多 3 个) */
+int bili_space_masterpiece(int64_t mid, BiliVideo *out, int max, int *count);
+/* 投稿视频(最新发布优先),page 从 1 开始 */
+int bili_space_videos(int64_t mid, int page, BiliVideo *out, int max,
+                      int *count, int *total);
+/* 按 bvid 补查 UP 主 mid/昵称(列表没带 mid 时兜底) */
+int bili_video_owner(const char *bvid, int64_t *mid, char *name, size_t namelen);
 
 /* 热门视频列表。page 从 1 开始。返回 0 成功,*count 输出条数 */
 int bili_popular(int page, BiliVideo *out, int max, int *count);

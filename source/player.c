@@ -264,6 +264,9 @@ static char s_cur_title[160];
 static int s_cur_qn = 16;
 static int64_t s_meta_aid = 0, s_meta_cid = 0;
 static char s_meta_bvid[16] = "";
+static int64_t s_up_mid = 0;
+static char s_up_name[64] = "";
+static int64_t s_space_req = 0;
 static u32 s_player_clock_ms = 0;   /* 供退出时补报进度 */
 static char s_toast[128] = "";      /* 上屏浮层提示(发弹幕结果等) */
 static u64  s_toast_until = 0;
@@ -371,6 +374,15 @@ void player_set_meta(int64_t aid, int64_t cid, const char *bvid) {
 	s_meta_aid = aid;
 	s_meta_cid = cid;
 	snprintf(s_meta_bvid, sizeof(s_meta_bvid), "%s", bvid ? bvid : "");
+}
+void player_set_up(int64_t mid, const char *name) {
+	s_up_mid = mid;
+	snprintf(s_up_name, sizeof(s_up_name), "%s", name ? name : "");
+}
+int64_t player_take_space_mid(void) {
+	int64_t m = s_space_req;
+	s_space_req = 0;
+	return m;
 }
 void player_set_login_cb(bool (*cb)(void)) { s_login_cb = cb; }
 /* 开机时从存档恢复本模块的偏好。3D 故意不存:它按视频逐个手动开
@@ -2566,6 +2578,7 @@ static int player_play_inner(const char *url, const char *title) {
 	p->vstream = p->astream = -1;
 	s_pref_3d = 0;          /* 每个视频默认 2D,要 3D 手动开 */
 	ui_set_3d(false);
+	s_space_req = 0;
 	p->ret = -1;
 	int ret = -1;
 	Thread dl_th = NULL;
@@ -3583,13 +3596,21 @@ static int player_play_inner(const char *url, const char *title) {
 					in_psettings = true;
 					ui_list_reset();   /* 滚动和高亮归零,别带着上次的状态进来 */
 				}
-				/* 这一行只放得下一条。没声音优先:3D 那条是"可以更好",
-				 * 静音是"东西没按预期工作",后者更需要解释 */
-				if (!p->audio_ok && p->audio_err[0])
-					ui_text(10, 146, UI_SHARP, UI_COL_ACCENT, p->audio_err);
-				else if (s_pref_3d != 0 && s_cur_qn < 32)
-					ui_text(10, 146, UI_SHARP, UI_COL_ACCENT,
-					        "3D 建议切 480P 更清晰");
+				/* UP 主信息条:点击进入个人空间 */
+				if (s_up_mid) {
+					char upl[96];
+					snprintf(upl, sizeof(upl), "UP主: %.70s",
+					         s_up_name[0] ? s_up_name : "未知");
+					if (ui_button(10, 141, 300, 22, upl, UI_COL_SEL,
+					              btn_touch, tp.px, tp.py)) {
+						s_space_req = s_up_mid;
+						p->quit = 1; ret = 0;
+					}
+				} else if (s_up_name[0]) {
+					char upl[96];
+					snprintf(upl, sizeof(upl), "UP主: %.70s", s_up_name);
+					ui_text(10, 146, UI_SHARP, UI_COL_DIM, upl);
+				}
 				if (ui_button(10, 100, 96, 40,
 				              s_pref_danmaku ? "弹幕:开" : "弹幕:关",
 				              UI_COL_SEL, btn_touch, tp.px, tp.py)) {
@@ -3612,8 +3633,14 @@ static int player_play_inner(const char *url, const char *title) {
 					if (s_meta_aid && comment_count() == 0 && !comment_loading())
 						comment_load_async(s_meta_aid, 1);
 				}
-				/* 底部按键提示跟随按键设置 */
-				{
+				/* 底部提示:没声音/3D 提示优先,否则显示按键提示 */
+				if (!p->audio_ok && p->audio_err[0])
+					ui_text_clipped(10, 204, UI_SHARP, UI_COL_ACCENT,
+					                p->audio_err, 300);
+				else if (s_pref_3d != 0 && s_cur_qn < 32)
+					ui_text(10, 204, UI_SHARP, UI_COL_ACCENT,
+					        "3D 建议切 480P 更清晰");
+				else {
 					char hint[96];
 					snprintf(hint, sizeof(hint), "%s 暂停  %s 返回  %s 同步",
 					         keymap_label(KM_PLAY), keymap_label(KM_BACK),
