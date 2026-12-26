@@ -1513,15 +1513,16 @@ int bili_space_info(int64_t mid, BiliUserInfo *out) {
 	char midstr[24];
 	i64_to_str(mid, midstr);
 
-	/* 基本信息(WBI 签名,失败再试旧接口) */
+	/* 基本信息(WBI 签名,失败再试旧接口)
+	 * 注意 platform=web 必须参与签名:只签 mid 会被风控 -352 */
 	{
 		char query[256];
-		const char *keys[] = { "mid" };
-		const char *vals[] = { midstr };
+		const char *keys[] = { "mid", "platform" };
+		const char *vals[] = { midstr, "web" };
 		Json *j = NULL;
 		char *body = NULL;
 		if ((s_mixin[0] || fetch_nav() == 0) &&
-		    wbi_sign(keys, vals, 1, s_mixin, net_now(), query, sizeof(query)) == 0) {
+		    wbi_sign(keys, vals, 2, s_mixin, net_now(), query, sizeof(query)) == 0) {
 			char url[384];
 			snprintf(url, sizeof(url),
 			         "https://api.bilibili.com/x/space/wbi/acc/info?%s", query);
@@ -1577,6 +1578,52 @@ int bili_space_info(int64_t mid, BiliUserInfo *out) {
 			int64_t v = 0;
 			if (json_get_int(j, -1, "data.archive.view", &v)) out->views = v;
 			if (json_get_int(j, -1, "data.likes", &v)) out->likes = v;
+			json_free(j);
+			free(body);
+		}
+	}
+
+	/* 公开 card 接口兜底:acc/info 被风控时仍可拿到昵称/头像/签名/等级/
+	 * 认证/粉丝数/获赞数(播放总数只有 upstat 有,未登录时保持未知) */
+	if (!out->name[0] || !out->face[0] || !out->sign[0] ||
+	    out->level == 0 || out->follower < 0 || out->likes < 0) {
+		char url[256];
+		snprintf(url, sizeof(url),
+		         "https://api.bilibili.com/x/web-interface/card?mid=%s", midstr);
+		char *body = NULL;
+		Json *j = api_get(url, &body);
+		if (j) {
+			int64_t v = 0;
+			if (!out->name[0])
+				json_get_str(j, -1, "data.card.name", out->name, sizeof(out->name));
+			if (!out->face[0]) {
+				json_get_str(j, -1, "data.card.face", out->face, sizeof(out->face));
+				fix_pic_url(out->face, sizeof(out->face));
+			}
+			if (!out->sign[0])
+				json_get_str(j, -1, "data.card.sign", out->sign, sizeof(out->sign));
+			if (!out->birthday[0])
+				json_get_str(j, -1, "data.card.birthday", out->birthday,
+				             sizeof(out->birthday));
+			if (!out->official[0]) {
+				if (!json_get_str(j, -1, "data.card.Official.title",
+				                  out->official, sizeof(out->official)))
+					json_get_str(j, -1, "data.card.official.title",
+					             out->official, sizeof(out->official));
+			}
+			if (out->level == 0 &&
+			    json_get_int(j, -1, "data.card.level_info.current_level", &v))
+				out->level = (int)v;
+			if (out->follower < 0) {
+				if (json_get_int(j, -1, "data.follower", &v) ||
+				    json_get_int(j, -1, "data.card.fans", &v))
+					out->follower = v;
+			}
+			if (out->following < 0 &&
+			    json_get_int(j, -1, "data.card.attention", &v))
+				out->following = v;
+			if (out->likes < 0 && json_get_int(j, -1, "data.like_num", &v))
+				out->likes = v;
 			json_free(j);
 			free(body);
 		}
@@ -1652,10 +1699,11 @@ int bili_space_videos(int64_t mid, int page, BiliVideo *out, int max,
 	Json *j = NULL;
 
 	if (s_mixin[0] || fetch_nav() == 0) {
-		const char *keys[] = { "mid", "order", "pn", "ps" };
-		const char *vals[] = { midstr, "pubdate", pnstr, "20" };
+		/* web_location 必须参与 WBI 签名,否则该接口直接 412 */
+		const char *keys[] = { "mid", "order", "pn", "ps", "web_location" };
+		const char *vals[] = { midstr, "pubdate", pnstr, "20", "1550101" };
 		char query[768];
-		if (wbi_sign(keys, vals, 4, s_mixin, net_now(),
+		if (wbi_sign(keys, vals, 5, s_mixin, net_now(),
 		             query, sizeof(query)) == 0) {
 			snprintf(url, sizeof(url),
 			         "https://api.bilibili.com/x/space/wbi/arc/search?%s", query);

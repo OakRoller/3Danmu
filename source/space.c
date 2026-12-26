@@ -196,6 +196,22 @@ static bool load_page(int page, bool jump_to_videos) {
 	int r = run_job(1, page == 1 ? "加载视频" : "加载中");
 	if (r != 0) {
 		snprintf(s_err, sizeof(s_err), "视频加载失败:%s", bili_last_error());
+		/* 即使投稿视频接口失败,代表作仍要重建组合列表并启动封面加载;
+		 * 否则 s_ncomb 为 0,上下键无法选中代表作,缩略图也会残留旧槽位 */
+		rebuild_comb();
+		if (s_ncomb > 0) thumb_start(s_comb, s_ncomb);
+		else thumb_stop();
+		if (jump_to_videos) {
+			s_sel = (s_nvid > 0) ? s_nmp : (s_ncomb > 0 ? 0 : -1);
+			s_scroll_t = (s_nvid > 0) ? vid_header_y() : 0;
+			clamp_scroll();
+			s_scroll = s_scroll_t;
+		} else if (s_sel < 0 && s_ncomb > 0) {
+			s_sel = 0;
+			s_scroll_t = 0;
+			clamp_scroll();
+			s_scroll = s_scroll_t;
+		}
 		return false;
 	}
 	s_page = page;
@@ -220,7 +236,10 @@ static bool load_page(int page, bool jump_to_videos) {
 /* ---------- 绘制 ---------- */
 static void draw_video_row(const BiliVideo *v, int comb_idx, float y, bool sel) {
 	if (y > 240.0f || y + SP_ROW_H < SP_LIST_Y) return;
-	if (sel) ui_rect_z(0, y, 0.15f, 400, SP_ROW_H - 4, UI_COL_SEL);
+	if (sel) {
+		ui_rect_z(0, y, 0.15f, 400, SP_ROW_H - 4, UI_COL_SEL);
+		ui_rect_z(0, y, 0.19f, 4, SP_ROW_H - 4, UI_COL_ACCENT);
+	}
 	const C2D_Image *im = thumb_get(comb_idx);
 	if (im) {
 		C2D_DrawImageAt(*im, 6, y + 2, 0.2f, NULL, 1.0f, 1.0f);
@@ -416,6 +435,8 @@ int space_open(int64_t mid, const char *name_hint, BiliVideo *picked) {
 		load_page(1, false);
 	} else if (s_ncomb > 0) {
 		thumb_start(s_comb, s_ncomb);
+	} else {
+		thumb_stop();
 	}
 
 	static u64 hold_t0 = 0, last_step = 0;
