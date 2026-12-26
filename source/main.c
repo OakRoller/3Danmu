@@ -411,14 +411,15 @@ static void draw_bottom_list(bool touched, float tx, float ty, ListActions *act)
 			/* 空闲时兼作按键说明(别再单画一行,会和条重叠——踩过) */
 			char hint[128];
 			if (s_count)
-				snprintf(hint, sizeof(hint), "%s播放 %s搜索 %s频道 %s/%s翻页",
+				snprintf(hint, sizeof(hint),
+				         "%s播放 %s搜索 切换频道 %s/%s %s/%s翻页",
 				         keymap_label(KM_PLAY), keymap_label(KM_SEARCH),
-				         keymap_label(KM_CHANNEL), keymap_label(KM_PREV),
-				         keymap_label(KM_NEXT));
+				         keymap_label(KM_CH_PREV), keymap_label(KM_CH_NEXT),
+				         keymap_label(KM_PREV), keymap_label(KM_NEXT));
 			else
 				snprintf(hint, sizeof(hint), "等待加载(%s 重试)",
 				         keymap_label(KM_PLAY));
-			ui_text_clipped_z(18, 210, 0.55f, UI_SHARP, UI_COL_DIM, hint, 284);
+			ui_text_clipped_z(12, 210, 0.55f, UI_SHARP, UI_COL_DIM, hint, 296);
 		}
 	}
 	/* 搜索/翻页没有按钮:Y 搜索、L/R 翻页(状态条有提示)。
@@ -1328,12 +1329,18 @@ int main(void) {
 			s_page--; load_list();
 		}
 		{
-			u32 chan = keymap_key(KM_CHANNEL);
-			bool combo = (chan == KEY_SELECT) && (kAct & KEY_SELECT) &&
-			             keymap_held(KM_EXIT, kHeldNow);
-			if (keymap_pressed(KM_CHANNEL, kAct, kHeldNow) && !combo) {
+			bool ch_prev = keymap_pressed(KM_CH_PREV, kAct, kHeldNow);
+			bool ch_next = keymap_pressed(KM_CH_NEXT, kAct, kHeldNow);
+			/* 与 START+SELECT 强制软解组合键区分(仅当频道键仍是 SELECT) */
+			bool combo = (kAct & KEY_SELECT) && keymap_held(KM_EXIT, kHeldNow);
+			if ((ch_prev || ch_next) && !combo) {
 				/* 频道循环只含 热门↔推荐;历史/收藏走下屏独立按钮。 */
-				s_mode = (s_mode == MODE_POPULAR) ? MODE_RECOMMEND : MODE_POPULAR;
+				if (s_mode == MODE_POPULAR)
+					s_mode = MODE_RECOMMEND;
+				else if (s_mode == MODE_RECOMMEND)
+					s_mode = MODE_POPULAR;
+				else
+					s_mode = ch_prev ? MODE_RECOMMEND : MODE_POPULAR;
 				s_hl_mode = -1;
 				s_page = 1;
 				load_list();

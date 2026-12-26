@@ -19,7 +19,8 @@ enum {
 	KM_LOGIN,       /* 登录 / 注销 */
 	KM_PREV,        /* 上一页 / 候选上一页 */
 	KM_NEXT,        /* 下一页 / 候选下一页 */
-	KM_CHANNEL,     /* 切换频道(推荐/热门) */
+	KM_CH_PREV,     /* 上一频道 */
+	KM_CH_NEXT,     /* 下一频道 */
 	KM_EXIT,        /* 退出程序 */
 	KM_SYNC,        /* 软解同步/流畅切换 */
 	KM_CONFIRM,     /* 输入法确认输入 */
