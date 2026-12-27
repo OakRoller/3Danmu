@@ -19,6 +19,8 @@
 #include "bili.h"
 #include "player.h"
 #include "space.h"
+#include "cache.h"
+#include "cache_ui.h"
 #include "thread_util.h"
 #include "danmaku.h"
 #include "ime.h"
@@ -78,6 +80,7 @@ static ListMode s_mode = MODE_RECOMMEND;   /* 默认进推荐(和官方 App 一�
 static int s_pending_mode = -1;   /* 登录界面里点了频道:退出后切过去 */
 static int64_t s_space_mid = 0;   /* 播放页点了 UP 主后待进入的空间 */
 static char s_space_name_hint[64] = "";
+static bool s_busy_space = false; /* 从空间进入播放:加载时上屏保持空间页 */
 static int s_hl_mode = -1;        /* 高亮覆盖:点击后立刻亮新的(-1=跟随 s_mode) */
 static char s_keyword[128] = {0};
 static char s_status[192] = "";
@@ -385,10 +388,11 @@ static void draw_list(void) {
 }
 
 typedef struct {
-	bool login, settings, hist, fav, popular, recommend;
+	bool login, settings, hist, fav, popular, recommend, search, cache;
 } ListActions;
 
-static void draw_bottom_list(bool touched, float tx, float ty, ListActions *act) {
+static void draw_bottom_list(bool touched, bool holding, bool released,
+                             float tx, float ty, ListActions *act) {
 	ui_begin_bottom();
 	ui_text(10, 4, UI_SHARP, UI_COL_TEXT, bili_logged_in() ? "已登录" : "未登录");
 	if (s_count == 0) {
@@ -424,39 +428,67 @@ static void draw_bottom_list(bool touched, float tx, float ty, ListActions *act)
 			ui_text_z(18, 210, 0.55f, UI_SHARP, UI_COL_DIM, hint);
 		}
 	}
-	/* 搜索/翻页没有按钮:Y 搜索、L/R 翻页(状态条有提示)。
-	 * 高亮 = s_hl_mode(点击后立刻切过去,连扫码登录期间也跟着走),
-	 * 未设置时跟随实际频道 s_mode */
+	/* 可滚动按钮面板:4 行 x 2 列(推荐/热门/历史/收藏/搜索/设置/缓存/登录)。
+	 * 触摸拖动滚动,松手判定点按;右侧滚动条,底部状态条固定。 */
+	static float bl_scroll = 0.0f, bl_y0 = 0.0f, bl_s0 = 0.0f;
+	static float bl_moved = 0.0f, bl_lx = 0.0f, bl_ly = 0.0f;
+	static bool bl_drag = false;
+	const float BL_Y = 30.0f, BL_H = 168.0f, BL_ROW = 46.0f;
+	const float BL_MAX = 10.0f;
+	bool bl_click = false;
+	if (touched && ty >= BL_Y && ty < BL_Y + BL_H) {
+		bl_y0 = ty; bl_s0 = bl_scroll; bl_moved = 0;
+		bl_drag = true; bl_lx = tx; bl_ly = ty;
+	}
+	if (holding && bl_drag) {
+		bl_lx = tx; bl_ly = ty;
+		float dy = ty - bl_y0;
+		float ady = dy < 0 ? -dy : dy;
+		if (ady > bl_moved) bl_moved = ady;
+		bl_scroll = bl_s0 - dy;
+	}
+	if (!holding) {
+		if (released && bl_drag && bl_moved < 8.0f) bl_click = true;
+		bl_drag = false;
+	}
+	if (bl_scroll < 0) bl_scroll = 0;
+	if (bl_scroll > BL_MAX) bl_scroll = BL_MAX;
+
 	int hl = (s_hl_mode >= 0) ? s_hl_mode : (int)s_mode;
-	if (ui_button(10, 32, 145, 40, "推荐",
-	              hl == MODE_RECOMMEND ? UI_COL_ACCENT : UI_COL_SEL,
-	              touched, tx, ty)) {
-		act->recommend = true;
-		s_hl_mode = MODE_RECOMMEND;
+	ui_clip(0, BL_Y, 314, BL_H);
+	#define MB(x, ry, label, bg) \
+		ui_button((x), BL_Y + (ry) - bl_scroll, 145, 40, (label), (bg), \
+		          bl_click, bl_lx, bl_ly)
+	if (MB(10, 0, "推荐",
+	       hl == MODE_RECOMMEND ? UI_COL_ACCENT : UI_COL_SEL)) {
+		act->recommend = true; s_hl_mode = MODE_RECOMMEND;
 	}
-	if (ui_button(165, 32, 145, 40, "热门",
-	              hl == MODE_POPULAR ? UI_COL_ACCENT : UI_COL_SEL,
-	              touched, tx, ty)) {
-		act->popular = true;
-		s_hl_mode = MODE_POPULAR;
+	if (MB(165, 0, "热门",
+	       hl == MODE_POPULAR ? UI_COL_ACCENT : UI_COL_SEL)) {
+		act->popular = true; s_hl_mode = MODE_POPULAR;
 	}
-	if (ui_button(10, 80, 145, 40, "历史",
-	              hl == MODE_HISTORY ? UI_COL_ACCENT : UI_COL_SEL,
-	              touched, tx, ty)) {
-		act->hist = true;
-		s_hl_mode = MODE_HISTORY;
+	if (MB(10, BL_ROW, "历史",
+	       hl == MODE_HISTORY ? UI_COL_ACCENT : UI_COL_SEL)) {
+		act->hist = true; s_hl_mode = MODE_HISTORY;
 	}
-	if (ui_button(165, 80, 145, 40, "收藏",
-	              hl == MODE_FAV ? UI_COL_ACCENT : UI_COL_SEL,
-	              touched, tx, ty)) {
-		act->fav = true;
-		s_hl_mode = MODE_FAV;
+	if (MB(165, BL_ROW, "收藏",
+	       hl == MODE_FAV ? UI_COL_ACCENT : UI_COL_SEL)) {
+		act->fav = true; s_hl_mode = MODE_FAV;
 	}
-	if (ui_button(10, 128, 145, 40, "设置", UI_COL_SEL, touched, tx, ty))
-		act->settings = true;
-	if (ui_button(165, 128, 145, 40, bili_logged_in() ? "注销" : "扫码登录",
-	              UI_COL_SEL, touched, tx, ty))
-		act->login = true;
+	if (MB(10, BL_ROW * 2, "搜索", UI_COL_SEL)) act->search = true;
+	if (MB(165, BL_ROW * 2, "设置", UI_COL_SEL)) act->settings = true;
+	if (MB(10, BL_ROW * 3, "缓存", UI_COL_SEL)) act->cache = true;
+	if (MB(165, BL_ROW * 3, bili_logged_in() ? "注销" : "扫码登录",
+	       UI_COL_SEL)) act->login = true;
+	#undef MB
+	ui_unclip();
+	if (BL_MAX > 0) {
+		ui_rect(314, BL_Y, 4, BL_H, C2D_Color32(0x30, 0x30, 0x3C, 0xFF));
+		float bh = BL_H * BL_H / (BL_ROW * 4 - 6);
+		if (bh < 16.0f) bh = 16.0f;
+		ui_rect(314, BL_Y + (BL_H - bh) * (bl_scroll / BL_MAX),
+		        4, bh, UI_COL_ACCENT);
+	}
 }
 
 /* ---------- 设置页 ----------
@@ -765,8 +797,12 @@ static void do_login(void) {
 		/* 下屏就是平时那张主页面(不另做界面):点哪个频道就切哪个,
 		 * 高亮跟着走,登录随之取消 */
 		ListActions act = { 0 };
+		bool l_held = (kh & KEY_TOUCH) != 0;
+		bool l_up = (hidKeysUp() & KEY_TOUCH) != 0;
+		touchPosition ltp = tp;
+		if (l_held) hidTouchRead(&ltp);
 		if (!ui_console_active())
-			draw_bottom_list(touched, tp.px, tp.py, &act);
+			draw_bottom_list(touched, l_held, l_up, ltp.px, ltp.py, &act);
 		ui_end();
 		if (act.popular || act.recommend || act.hist || act.fav) {
 			/* 历史/收藏仍需登录,登录未完成时点它们无意义 → 只接受热门/推荐 */
@@ -886,6 +922,10 @@ static int run_bg(int (*fn)(void *), void *arg, const char *msg) {
 
 static void busy_frame(const char *msg) {
 	snprintf(s_busy, sizeof(s_busy), "%s", msg);
+	if (s_busy_space) {
+		space_draw_busy(msg);
+		return;
+	}
 	if (s_busy_minimal) {
 		/* 两屏都要画:少画一屏的话,GPU 的两个后台缓冲各留着一份旧内容,
 		 * 表现就是闪烁(这个坑在选集页和调试台那里已经踩过) */
@@ -902,7 +942,7 @@ static void busy_frame(const char *msg) {
 	draw_list();
 	if (!ui_console_active()) {
 		ListActions dummy = { 0 };
-		draw_bottom_list(false, 0, 0, &dummy);
+		draw_bottom_list(false, false, false, 0, 0, &dummy);
 	}
 	ui_end();
 }
@@ -987,6 +1027,7 @@ static void play_stream(BiliVideo *v, int64_t cid, const char *disp_title) {
 	}
 	player_set_meta(v->aid, cid, v->bvid);
 	player_set_up(v->mid, v->author);
+	player_set_cache_meta(v->pic, v->duration);
 	/* 【每次开播都从存档重读弹幕开关】播放页里也能开关弹幕,而那个改动
 	 * 落在 player.c 的静态变量上,main.c 的 g_danmaku 并不知道。
 	 * 不重读的话,这里会拿一个过期的值把用户刚才的选择覆盖掉。
@@ -1140,11 +1181,58 @@ static void space_flow(int64_t mid) {
 		if (net_is_shutting_down() || aptShouldClose()) break;
 		int r = space_open(mid, s_space_name_hint, &pick);
 		if (r != 1) break;
+		s_busy_space = true;
 		play_video_item(&pick, false);
+		s_busy_space = false;
 		if (s_space_mid > 0) {
 			mid = s_space_mid;
 			s_space_mid = 0;
 			continue;
+		}
+		if (net_is_shutting_down() || aptShouldClose()) break;
+	}
+	if (s_count > 0 && !net_is_shutting_down()) thumb_start(s_list, s_count);
+}
+
+static void play_cached_item(const CacheItem *ci) {
+	char path[256], dpath[256];
+	cache_video_path(ci->bvid, path, sizeof(path));
+	cache_danmaku_path(ci->bvid, dpath, sizeof(dpath));
+	dm_free();
+	sub_free();
+	player_set_pages(NULL, NULL, 0, 0);
+	g_danmaku = settings_get("danmaku", g_danmaku ? 1 : 0) != 0;
+	if (g_danmaku) dm_load_file(dpath);
+	player_set_meta(ci->aid, ci->cid, ci->bvid);
+	player_set_up(ci->up_mid, ci->up_name);
+	player_set_cache_meta(ci->pic, ci->duration);
+	player_set_prefs(g_danmaku, g_force_sw, ci->qn);
+	s_busy[0] = 0;
+	s_space_mid = 0;
+	player_play(path, ci->title);
+	{
+		int64_t sm = player_take_space_mid();
+		if (sm > 0) {
+			s_space_mid = sm;
+			snprintf(s_space_name_hint, sizeof(s_space_name_hint), "%s",
+			         ci->up_name);
+		}
+	}
+	s_busy[0] = 0;
+	dm_free();
+	sub_free();
+}
+
+static void cache_flow(void) {
+	for (;;) {
+		CacheItem pick;
+		int r = cache_page_open(&pick);
+		if (r != 1) break;
+		play_cached_item(&pick);
+		if (s_space_mid > 0) {
+			int64_t mid = s_space_mid;
+			s_space_mid = 0;
+			space_flow(mid);
 		}
 		if (net_is_shutting_down() || aptShouldClose()) break;
 	}
@@ -1237,6 +1325,7 @@ int main(void) {
 		bili_init();
 		printf("%s\n", bili_logged_in() ? "logged in" : "not logged in (press X)");
 	}
+	cache_init();
 
 	load_list();
 	ui_bottom_debug(false); /* 启动完成,切到操作提示面板 */
@@ -1464,10 +1553,23 @@ int main(void) {
 				ui_bottom_debug(false);
 			}
 		} else {
-			draw_bottom_list(touched, tp.px, tp.py, &act);
+			bool m_held = (hidKeysHeld() & KEY_TOUCH) != 0;
+			bool m_up = (hidKeysUp() & KEY_TOUCH) != 0;
+			touchPosition mtp = tp;
+			if (m_held) hidTouchRead(&mtp);
+			draw_bottom_list(touched, m_held, m_up, mtp.px, mtp.py, &act);
 		}
 		ui_end();
 
+		if (act.search) do_search();
+		if (act.cache) {
+			cache_flow();
+			if (net_is_shutting_down() || aptShouldClose()) {
+				net_shutdown_begin();
+				ui_trace_sync("exit: bail after cache");
+				break;
+			}
+		}
 		if (act.login) {
 			do_login();
 			if (s_pending_mode >= 0) {
@@ -1513,6 +1615,8 @@ int main(void) {
 
 	/* 逐步落盘:万一还是卡在 "Closing software",trace.log 的最后一行
 	 * 就指出卡在哪一步。异步日志在进程被杀时来不及写,所以用同步版。 */
+	ui_trace_sync("exit: cache_exit");
+	cache_exit();
 	ui_trace_sync("exit: thumb_exit");
 	thumb_exit();
 	ui_trace_sync("exit: net_exit");

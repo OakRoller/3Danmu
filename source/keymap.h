@@ -24,6 +24,8 @@ enum {
 	KM_EXIT,        /* 退出程序 */
 	KM_SYNC,        /* 软解同步/流畅切换 */
 	KM_CONFIRM,     /* 输入法确认输入 */
+	KM_SELECT,      /* 缓存页:进入/退出选择模式 */
+	KM_DELETE,      /* 缓存页:删除选中 */
 	KM_COUNT
 };
 

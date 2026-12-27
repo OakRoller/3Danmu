@@ -25,7 +25,7 @@
 #include "ui.h"   /* printf 要经 ui_printf 才进得了调试台环形缓冲 */
 
 #define THUMB_CACHE_DIR "sdmc:/3ds/3danmu/thumbs"
-#define SLOTS    24
+#define SLOTS    32
 #define TEX_W    128
 #define TEX_H    64
 

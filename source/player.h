@@ -37,6 +37,8 @@ void player_prefs_init(void);
 void player_set_meta(int64_t aid, int64_t cid, const char *bvid);
 /* 当前视频 UP 主(下屏显示,点击进入个人空间) */
 void player_set_up(int64_t mid, const char *name);
+/* 缓存按钮需要的信息(封面 URL / 列表时长) */
+void player_set_cache_meta(const char *pic, int duration);
 /* 播放中点击 UP 主后取走要进入的空间 mid(0 = 无请求) */
 int64_t player_take_space_mid(void);
 /* 登录回调:发弹幕时未登录则调用(阻塞直到登录流程结束),

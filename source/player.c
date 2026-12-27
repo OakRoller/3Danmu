@@ -21,6 +21,7 @@
 #include <libavutil/opt.h>
 
 #include "player.h"
+#include "cache.h"
 #include "thread_util.h"
 #include "net.h"
 #include "settings.h"
@@ -98,6 +99,7 @@ typedef struct {
 typedef struct {
 	/* 网络 & 解封装 */
 	NetStream ns;
+	FILE *local_fp;              /* 非 NULL = 播放本地缓存文件 */
 	NetRing ring;
 	AVIOContext *avio;
 	AVFormatContext *fmt;
@@ -264,6 +266,8 @@ static char s_cur_title[160];
 static int s_cur_qn = 16;
 static int64_t s_meta_aid = 0, s_meta_cid = 0;
 static char s_meta_bvid[16] = "";
+static char s_meta_pic[192] = "";
+static int s_meta_dur = 0;
 static int64_t s_up_mid = 0;
 static char s_up_name[64] = "";
 static int64_t s_space_req = 0;
@@ -379,6 +383,10 @@ void player_set_up(int64_t mid, const char *name) {
 	s_up_mid = mid;
 	snprintf(s_up_name, sizeof(s_up_name), "%s", name ? name : "");
 }
+void player_set_cache_meta(const char *pic, int duration) {
+	snprintf(s_meta_pic, sizeof(s_meta_pic), "%s", pic ? pic : "");
+	s_meta_dur = duration;
+}
 int64_t player_take_space_mid(void) {
 	int64_t m = s_space_req;
 	s_space_req = 0;
@@ -415,16 +423,48 @@ void player_set_prefs(bool danmaku_on, bool force_sw, int qn) {
 static void downloader_main(void *arg) {
 	Player *p = (Player *)arg;
 	NetRing *r = &p->ring;
-	/* httpc 上下文有线程亲和性:在本线程重建连接 */
-	if (ns_rebind(&p->ns) != 0) {
-		r->err = 1;
-		return;
+	if (!p->local_fp) {
+		/* httpc 上下文有线程亲和性:在本线程重建连接 */
+		if (ns_rebind(&p->ns) != 0) {
+			r->err = 1;
+			return;
+		}
+		if (p->ns.size) r->total = p->ns.size;
 	}
-	if (p->ns.size) r->total = p->ns.size;
 
 	u64 last_read_ms = osGetTime();   /* 上次真正从 socket 读到东西的时刻 */
 	int stall_count = 0;              /* 本次播放累计断线次数 */
 	while (!r->quit) {
+		if (p->local_fp) {
+			if (r->seek_req) {
+				if (fseek(p->local_fp, (long)r->seek_target, SEEK_SET) == 0) {
+					r->rd = r->wr = 0;
+					r->base = r->seek_target;
+					r->eof = 0;
+				}
+				__dmb();
+				r->seek_req = 0;
+				continue;
+			}
+			u32 used = r->wr - r->rd;
+			u32 space = RING_CAP - used;
+			if (space < 4096 || r->eof || r->err) {
+				svcSleepThread(2 * 1000 * 1000LL);
+				continue;
+			}
+			u32 widx = r->wr % RING_CAP;
+			u32 chunk = RING_CAP - widx;
+			if (chunk > space) chunk = space;
+			if (chunk > 65536) chunk = 65536;
+			size_t n = fread(r->buf + widx, 1, chunk, p->local_fp);
+			if (n > 0) {
+				__dmb();
+				r->wr += (u32)n;
+			} else {
+				r->eof = 1;
+			}
+			continue;
+		}
 		if (r->seek_req) {
 			/* 【seek 失败也要重连,不能一次就判死】
 			 * 拖进度条 = 断开 + 按新 Range 重连 + 一次 HTTPS 握手,
@@ -2597,12 +2637,28 @@ static int player_play_inner(const char *url, const char *title) {
 	 * 是「按 HOME 半天没反应」——那比掉几帧难受得多。 */
 	APT_SetAppCpuTimeLimit(30);
 
-	/* 开流也是一次同步 HTTPS,实测几秒起步 —— 同样别把界面冻住 */
-	s_open_url = url;
-	/* ns_open 只做 HTTP:重定向每层约 2KB 栈,32KB 够用 */
-	if (run_open(p, ns_open_job, "连接中", 32 * 1024) != 0) {
-		printf("stream open failed (or cancelled)\n");
-		return -1;
+	/* 本地缓存文件直接 fopen,不走 HTTP */
+	bool is_local = (!strncmp(url, "sdmc:/", 6) || !strncmp(url, "file://", 7));
+	if (is_local) {
+		const char *path = (!strncmp(url, "file://", 7)) ? url + 7 : url;
+		p->local_fp = fopen(path, "rb");
+		if (!p->local_fp) {
+			printf("local open failed: %.80s\n", path);
+			return -1;
+		}
+		fseek(p->local_fp, 0, SEEK_END);
+		long sz = ftell(p->local_fp);
+		fseek(p->local_fp, 0, SEEK_SET);
+		p->ns.size = sz > 0 ? (u64)sz : 0;
+		printf("local file %ld bytes\n", sz);
+	} else {
+		/* 开流也是一次同步 HTTPS,实测几秒起步 —— 同样别把界面冻住 */
+		s_open_url = url;
+		/* ns_open 只做 HTTP:重定向每层约 2KB 栈,32KB 够用 */
+		if (run_open(p, ns_open_job, "连接中", 32 * 1024) != 0) {
+			printf("stream open failed (or cancelled)\n");
+			return -1;
+		}
 	}
 
 	/* 启动下载线程(独占网络连接,持续填充环形缓冲) */
@@ -3565,43 +3621,102 @@ static int player_play_inner(const char *url, const char *title) {
 						ui_text_z(bx, BAR_Y - 33, 0.7f, UI_SHARP, UI_COL_WHITE, db);
 					}
 				}
-				/* 多 P 视频:这个位置放「选集」而不是「返回」。
-				 * 返回本来就有 B 键(下面那行提示里写着),而选集在播放中
-				 * 是没有别的入口的 —— 把唯一没有替代品的功能放在按钮上。
-				 * 单 P 视频照旧显示「返回」:这时选集按钮点了也没意义。 */
+				/* 按钮面板可滚动:3 行 x 3 列,可视区只放得下 2 行;
+				 * 进度条与 UP 主条固定在下面。触摸滑动滚动,松手判定点按。 */
+				static float bp_scroll = 0.0f, bp_y0 = 0.0f, bp_s0 = 0.0f;
+				static float bp_moved = 0.0f, bp_lx = 0.0f, bp_ly = 0.0f;
+				static bool bp_drag = false;
+				bool bp_click = false;
+				const float BP_Y = 46.0f, BP_H = 88.0f;
+				const float BP_MAX = 44.0f;
+				if (touched && tp.py >= BP_Y && tp.py < BP_Y + BP_H) {
+					bp_y0 = tp.py; bp_s0 = bp_scroll; bp_moved = 0;
+					bp_drag = true; bp_lx = tp.px; bp_ly = tp.py;
+				}
+				if (holding && bp_drag) {
+					bp_lx = tp.px; bp_ly = tp.py;
+					float dy = tp.py - bp_y0;
+					float ady = dy < 0 ? -dy : dy;
+					if (ady > bp_moved) bp_moved = ady;
+					bp_scroll = bp_s0 - dy;
+				}
+				if (!holding) {
+					if ((kUp & KEY_TOUCH) && bp_drag && bp_moved < 8.0f)
+						bp_click = true;
+					bp_drag = false;
+				}
+				if (bp_scroll < 0) bp_scroll = 0;
+				if (bp_scroll > BP_MAX) bp_scroll = BP_MAX;
+
+				ui_clip(0, BP_Y, 314, BP_H);
+				#define PB(x, ry, label, bg) \
+					ui_button((x), BP_Y + (ry) - bp_scroll, 96, 40, (label), \
+					          (bg), bp_click, bp_lx, bp_ly)
 				if (s_pg_n > 1) {
-					if (ui_button(10, 50, 96, 40, "选集", UI_COL_SEL,
-					              btn_touch, tp.px, tp.py)) {
+					if (PB(10, 0, "选集", UI_COL_SEL)) {
 						in_pages = true;
-						/* 选集页有自己的滚动状态,但设置页的列表控件是全局的
-						 * —— 先归零,免得两边互相污染 */
 						ui_list_reset();
-						/* 打开时把当前这一 P 大致居中,免得还要自己滑去找 */
 						pg_scroll = (float)s_pg_cur * 34.0f - 68.0f;
 						if (pg_scroll < 0) pg_scroll = 0;
 						pg_drag = pg_bardrag = false;
 						pg_moved = 0.0f;
-						/* 【不暂停】和评论区一致:上屏照常播,下屏翻列表。
-						 * 双屏机器上「上面放着、下面操作」本来就是最自然的
-						 * 用法,为翻个列表把视频停掉反而多此一举。 */
 					}
-				} else if (ui_button(10, 50, 96, 40, "返回", UI_COL_SEL,
-				                     btn_touch, tp.px, tp.py)) {
+				} else if (PB(10, 0, "返回", UI_COL_SEL)) {
 					p->quit = 1; ret = 0;
 				}
-				if (ui_button(112, 50, 96, 40, p->pause ? "播放" : "暂停",
-				              UI_COL_SEL, btn_touch, tp.px, tp.py)) do_pause = true;
-				if (ui_button(214, 50, 96, 40, "设置", UI_COL_SEL,
-				              btn_touch, tp.px, tp.py)) {
+				if (PB(112, 0, p->pause ? "播放" : "暂停", UI_COL_SEL))
+					do_pause = true;
+				if (PB(214, 0, "设置", UI_COL_SEL)) {
 					in_psettings = true;
-					ui_list_reset();   /* 滚动和高亮归零,别带着上次的状态进来 */
+					ui_list_reset();
 				}
-				/* UP 主信息条:点击进入个人空间 */
+				if (PB(10, 46, s_pref_danmaku ? "弹幕:开" : "弹幕:关",
+				       UI_COL_SEL)) {
+					s_pref_danmaku = !s_pref_danmaku;
+					settings_set("danmaku", s_pref_danmaku);
+				}
+				if (PB(112, 46, "发弹幕", UI_COL_SEL))
+					want_dm_input = true;
+				if (PB(214, 46, "评论", UI_COL_SEL)) {
+					in_comments = true;
+					if (s_meta_aid && comment_count() == 0 && !comment_loading())
+						comment_load_async(s_meta_aid, 1);
+				}
+				if (PB(10, 92, "缓存", UI_COL_SEL)) {
+					if (s_meta_bvid[0]) {
+						if (cache_has_complete(s_meta_bvid)) {
+							snprintf(s_toast, sizeof(s_toast), "已缓存");
+						} else if (cache_is_queued(s_meta_bvid)) {
+							snprintf(s_toast, sizeof(s_toast), "已在缓存队列");
+						} else {
+							int dur = p->duration > 0.5 ? (int)p->duration
+							                            : s_meta_dur;
+							int rc = cache_enqueue(s_meta_bvid, s_cur_title,
+							                       s_up_name, s_up_mid,
+							                       s_meta_aid, s_meta_cid,
+							                       dur, s_cur_qn, s_meta_pic);
+							snprintf(s_toast, sizeof(s_toast),
+							         rc == 0 ? "已加入缓存队列" : "缓存队列已满");
+						}
+						s_toast_until = osGetTime() + 2500;
+					}
+				}
+				#undef PB
+				ui_unclip();
+				if (BP_MAX > 0) {
+					ui_rect(314, BP_Y, 4, BP_H, C2D_Color32(0x30, 0x30, 0x3C, 0xFF));
+					float bh = BP_H * BP_H / 132.0f;
+					if (bh < 16.0f) bh = 16.0f;
+					ui_rect(314, BP_Y + (BP_H - bh) * (bp_scroll / BP_MAX),
+					        4, bh, UI_COL_ACCENT);
+				}
+
+				/* UP 主信息条:高度约为暂停按钮一半多一点 */
 				if (s_up_mid) {
 					char upl[96];
 					snprintf(upl, sizeof(upl), "UP主: %.70s",
 					         s_up_name[0] ? s_up_name : "未知");
-					if (ui_button(10, 141, 300, 22, upl, UI_COL_SEL,
+					if (ui_button(10, 136, 300, 26, upl, UI_COL_SEL,
 					              btn_touch, tp.px, tp.py)) {
 						s_space_req = s_up_mid;
 						p->quit = 1; ret = 0;
@@ -3609,29 +3724,7 @@ static int player_play_inner(const char *url, const char *title) {
 				} else if (s_up_name[0]) {
 					char upl[96];
 					snprintf(upl, sizeof(upl), "UP主: %.70s", s_up_name);
-					ui_text(10, 146, UI_SHARP, UI_COL_DIM, upl);
-				}
-				if (ui_button(10, 100, 96, 40,
-				              s_pref_danmaku ? "弹幕:开" : "弹幕:关",
-				              UI_COL_SEL, btn_touch, tp.px, tp.py)) {
-					s_pref_danmaku = !s_pref_danmaku;
-					/* 【播放中改的也要存】原来只有设置页那个开关落盘,
-					 * 这里改完下个视频就被主程序的值覆盖回去 ——
-					 * 用户的感受是「关了又自己开回来」。
-					 * 同一个设置有两个入口时,两个都得落盘,
-					 * 否则「哪次算数」取决于用户从哪儿点的。 */
-					settings_set("danmaku", s_pref_danmaku);
-				}
-				if (ui_button(112, 100, 96, 40, "发弹幕",
-				              UI_COL_SEL, btn_touch, tp.px, tp.py))
-					want_dm_input = true;
-				/* 右下角:评论区。视频不暂停 —— 双屏机器上「上屏看片、
-				 * 下屏看评论」本来就是最自然的用法 */
-				if (ui_button(214, 100, 96, 40, "评论",
-				              UI_COL_SEL, btn_touch, tp.px, tp.py)) {
-					in_comments = true;
-					if (s_meta_aid && comment_count() == 0 && !comment_loading())
-						comment_load_async(s_meta_aid, 1);
+					ui_text(10, 141, UI_SHARP, UI_COL_DIM, upl);
 				}
 				/* 底部提示:没声音/3D 提示优先,否则显示按键提示 */
 				if (!p->audio_ok && p->audio_err[0])
@@ -3798,6 +3891,7 @@ done:
 	}
 	ui_trace_sync("exit: comment_free");
 	comment_free();   /* 评论线程可能还在跑,收掉 */
+	if (p->local_fp) { fclose(p->local_fp); p->local_fp = NULL; }
 	if (p->ring.buf) { free(p->ring.buf); p->ring.buf = NULL; }
 	ui_trace_sync("exit: player_cleanup");
 	player_cleanup(p);

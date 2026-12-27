@@ -463,6 +463,21 @@ static void draw_space_bottom(bool touched, float tx, float ty,
 }
 
 /* ---------- 对外 ---------- */
+void space_draw_busy(const char *msg) {
+	draw_space_top();
+	if (msg && msg[0]) {
+		float tw = ui_text_width(msg, UI_SHARP);
+		if (tw > 340.0f) tw = 340.0f;
+		ui_rect_z(200.0f - tw / 2.0f - 12, 104, 0.75f, tw + 24, 32,
+		          C2D_Color32(0, 0, 0, 0xD0));
+		ui_text_clipped_z(200.0f - tw / 2.0f, 110, 0.85f, UI_SHARP,
+		                  UI_COL_WHITE, msg, 340.0f);
+	}
+	int wf = 0, wb = 0;
+	draw_space_bottom(false, 0, 0, &wf, &wb);
+	ui_end();
+}
+
 int space_open(int64_t mid, const char *name_hint, BiliVideo *picked) {
 	if (mid <= 0) return 0;
 	bool new_mid = (mid != s_mid);

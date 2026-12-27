@@ -30,12 +30,14 @@ static const char *const ACTION_NAMES[KM_COUNT] = {
 	"上移选择", "下移选择", "播放/暂停", "返回/取消",
 	"搜索", "登录/注销", "上一页", "下一页",
 	"上一频道", "下一频道", "退出程序", "同步模式", "输入确认",
+	"选择", "删除",
 };
 
 static const char *const SETTING_KEYS[KM_COUNT] = {
 	"key_up", "key_down", "key_play", "key_back",
 	"key_search", "key_login", "key_prev", "key_next",
 	"key_ch_prev", "key_ch_next", "key_exit", "key_sync", "key_confirm",
+	"key_select", "key_delete",
 };
 
 /* 每个动作默认绑定单个按键;组合键由用户自行录制 */
@@ -43,6 +45,7 @@ static const u32 DEFAULTS[KM_COUNT] = {
 	KEY_UP, KEY_DOWN, KEY_A, KEY_B,
 	KEY_Y, KEY_X, KEY_L, KEY_R,
 	KEY_ZL, KEY_ZR, KEY_START, KEY_X, KEY_START,
+	KEY_X, KEY_Y,
 };
 
 static u32 s_keys[KM_COUNT];
