@@ -86,7 +86,7 @@ static void write_meta(const CacheItem *it, int complete) {
 }
 
 static bool read_meta(const char *dir, CacheItem *it) {
-	char path[320];
+	char path[400];
 	snprintf(path, sizeof(path), "%s/meta.txt", dir);
 	FILE *f = fopen(path, "r");
 	if (!f) return false;

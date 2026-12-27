@@ -5,6 +5,7 @@
 #include "cache_ui.h"
 #include "cache.h"
 #include "bili.h"
+#include "net.h"
 #include "thumb.h"
 #include "ui.h"
 #include "keymap.h"
