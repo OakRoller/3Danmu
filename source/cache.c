@@ -201,10 +201,15 @@ static void download_item(CacheItem *it) {
 				acc = 0;
 				t_speed = now;
 			}
+			/* 已收满 Content-Length 就直接结束,不再多读一次:
+			 * CDN 在最后一段后常直接断开,ns_read 会返回错误码而不是 0,
+			 * 旧逻辑会因此把已经完整下好的文件判成失败 */
+			if (total && done >= total) { eof = true; break; }
 		} else if (n == 0) {
 			eof = true;
 			break;
 		} else {
+			if (total && done >= total) { eof = true; break; }
 			if (++retry > 4) break;
 			if (ns_seek(&ns, done) != 0) {
 				svcSleepThread(300 * 1000 * 1000LL);
@@ -216,7 +221,7 @@ static void download_item(CacheItem *it) {
 	fclose(f);
 	ns_close(&ns);
 	if (it->cancel) { it->state = 0; return; }
-	bool ok = eof && (!total || done >= total);
+	bool ok = total ? (done >= total) : eof;
 	if (ok) {
 		write_meta(it, 1);
 		it->speed = 0;
