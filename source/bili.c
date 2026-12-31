@@ -467,6 +467,7 @@ static void parse_video_item(const Json *j, int el, BiliVideo *v, bool is_search
 	strip_html(v->title);
 	if (is_search) {
 		json_get_str(j, el, "author", v->author, sizeof(v->author));
+		json_get_int(j, el, "mid", &v->mid);
 		char dur[24] = {0};
 		if (json_get_str(j, el, "duration", dur, sizeof(dur)))
 			v->duration = parse_duration(dur);
@@ -475,6 +476,7 @@ static void parse_video_item(const Json *j, int el, BiliVideo *v, bool is_search
 		v->cid = 0; /* 搜索接口不给 cid */
 	} else {
 		json_get_str(j, el, "owner.name", v->author, sizeof(v->author));
+		json_get_int(j, el, "owner.mid", &v->mid);
 		int64_t d = 0, view = -1, cid = 0, np = 0;
 		if (json_get_int(j, el, "duration", &d)) v->duration = (int)d;
 		if (json_get_int(j, el, "stat.view", &view)) v->views = view;
@@ -564,6 +566,7 @@ int bili_recommend(int page, BiliVideo *out, int max, int *count) {
 		json_get_str(j, el, "title", v->title, sizeof(v->title));
 		fix_pic_url(v->pic, sizeof(v->pic));
 		json_get_str(j, el, "owner.name", v->author, sizeof(v->author));
+		json_get_int(j, el, "owner.mid", &v->mid);
 		int64_t d = 0, play = -1, cid = 0, np = 0;
 		if (json_get_int(j, el, "duration", &d)) v->duration = (int)d;
 		if (json_get_int(j, el, "stat.view", &play)) v->views = play;
@@ -644,6 +647,7 @@ int bili_fav(int page, BiliVideo *out, int max, int *count) {
 		json_get_str(j, el, "cover", v->pic, sizeof(v->pic));
 		fix_pic_url(v->pic, sizeof(v->pic));
 		json_get_str(j, el, "upper.name", v->author, sizeof(v->author));
+		json_get_int(j, el, "upper.mid", &v->mid);
 		int64_t d = 0, play = -1, np = 0;
 		if (json_get_int(j, el, "duration", &d)) v->duration = (int)d;
 		if (json_get_int(j, el, "cnt_info.play", &play)) v->views = play;
@@ -754,6 +758,7 @@ static int search_web(const char *keyword, int page, BiliVideo *out, int max,
 		json_get_str(j, el, "title", v->title, sizeof(v->title));
 		strip_html(v->title);   /* 命中词有 <em> 高亮标签 */
 		json_get_str(j, el, "author", v->author, sizeof(v->author));
+		json_get_int(j, el, "mid", &v->mid);
 		json_get_int(j, el, "aid", &v->aid);
 		json_get_str(j, el, "pic", v->pic, sizeof(v->pic));
 		fix_pic_url(v->pic, sizeof(v->pic));
@@ -844,6 +849,8 @@ int bili_search(const char *keyword, int page, BiliVideo *out, int max, int *cou
 		if (!json_get_str(j, el, "author", v->author, sizeof(v->author)) ||
 		    !v->author[0])
 			json_get_str(j, el, "owner.name", v->author, sizeof(v->author));
+		if (!json_get_int(j, el, "mid", &v->mid))
+			json_get_int(j, el, "uid", &v->mid);
 		int64_t play = -1;
 		if (json_get_int(j, el, "play", &play) ||
 		    json_get_int(j, el, "stat.view", &play) ||
@@ -1495,6 +1502,297 @@ int bili_get_play_url(const char *bvid, int64_t cid, int qn, char *url_out, size
 		if (ok) { printf("app playurl ok\n"); return 0; }
 	}
 	return -1;
+}
+
+/* ---------- 个人空间 ---------- */
+
+int bili_space_info(int64_t mid, BiliUserInfo *out) {
+	memset(out, 0, sizeof(*out));
+	out->mid = mid;
+	out->following = out->follower = out->views = out->likes = -1;
+	char midstr[24];
+	i64_to_str(mid, midstr);
+
+	/* 基本信息(WBI 签名,失败再试旧接口)
+	 * 注意 platform=web 必须参与签名:只签 mid 会被风控 -352 */
+	{
+		char query[256];
+		const char *keys[] = { "mid", "platform" };
+		const char *vals[] = { midstr, "web" };
+		Json *j = NULL;
+		char *body = NULL;
+		if ((s_mixin[0] || fetch_nav() == 0) &&
+		    wbi_sign(keys, vals, 2, s_mixin, net_now(), query, sizeof(query)) == 0) {
+			char url[384];
+			snprintf(url, sizeof(url),
+			         "https://api.bilibili.com/x/space/wbi/acc/info?%s", query);
+			j = api_get(url, &body);
+		}
+		if (!j) {
+			char url[256];
+			snprintf(url, sizeof(url),
+			         "https://api.bilibili.com/x/space/acc/info?mid=%s", midstr);
+			j = api_get(url, &body);
+		}
+		if (j) {
+			json_get_str(j, -1, "data.name", out->name, sizeof(out->name));
+			json_get_str(j, -1, "data.face", out->face, sizeof(out->face));
+			json_get_str(j, -1, "data.sign", out->sign, sizeof(out->sign));
+			json_get_str(j, -1, "data.birthday", out->birthday, sizeof(out->birthday));
+			json_get_str(j, -1, "data.official.title", out->official, sizeof(out->official));
+			int64_t lv = 0;
+			if (json_get_int(j, -1, "data.level", &lv)) out->level = (int)lv;
+			char isf[8] = {0};
+			if (json_get_str(j, -1, "data.is_followed", isf, sizeof(isf)))
+				out->followed = (!strcmp(isf, "true") || !strcmp(isf, "1"));
+			fix_pic_url(out->face, sizeof(out->face));
+			json_free(j);
+			free(body);
+		}
+	}
+
+	/* 关注 / 粉丝 */
+	{
+		char url[256];
+		snprintf(url, sizeof(url),
+		         "https://api.bilibili.com/x/relation/stat?vmid=%s", midstr);
+		char *body = NULL;
+		Json *j = api_get(url, &body);
+		if (j) {
+			int64_t v = 0;
+			if (json_get_int(j, -1, "data.following", &v)) out->following = v;
+			if (json_get_int(j, -1, "data.follower", &v)) out->follower = v;
+			json_free(j);
+			free(body);
+		}
+	}
+
+	/* 播放 / 获赞(需要登录;失败保持 -1 未知) */
+	{
+		char url[256];
+		snprintf(url, sizeof(url),
+		         "https://api.bilibili.com/x/space/upstat?mid=%s", midstr);
+		char *body = NULL;
+		Json *j = api_get(url, &body);
+		if (j) {
+			int64_t v = 0;
+			if (json_get_int(j, -1, "data.archive.view", &v)) out->views = v;
+			if (json_get_int(j, -1, "data.likes", &v)) out->likes = v;
+			json_free(j);
+			free(body);
+		}
+	}
+
+	/* 公开 card 接口兜底:acc/info 被风控时仍可拿到昵称/头像/签名/等级/
+	 * 认证/粉丝数/获赞数(播放总数只有 upstat 有,未登录时保持未知) */
+	if (!out->name[0] || !out->face[0] || !out->sign[0] ||
+	    out->level == 0 || out->follower < 0 || out->likes < 0) {
+		char url[256];
+		snprintf(url, sizeof(url),
+		         "https://api.bilibili.com/x/web-interface/card?mid=%s", midstr);
+		char *body = NULL;
+		Json *j = api_get(url, &body);
+		if (j) {
+			int64_t v = 0;
+			if (!out->name[0])
+				json_get_str(j, -1, "data.card.name", out->name, sizeof(out->name));
+			if (!out->face[0]) {
+				json_get_str(j, -1, "data.card.face", out->face, sizeof(out->face));
+				fix_pic_url(out->face, sizeof(out->face));
+			}
+			if (!out->sign[0])
+				json_get_str(j, -1, "data.card.sign", out->sign, sizeof(out->sign));
+			if (!out->birthday[0])
+				json_get_str(j, -1, "data.card.birthday", out->birthday,
+				             sizeof(out->birthday));
+			if (!out->official[0]) {
+				if (!json_get_str(j, -1, "data.card.Official.title",
+				                  out->official, sizeof(out->official)))
+					json_get_str(j, -1, "data.card.official.title",
+					             out->official, sizeof(out->official));
+			}
+			if (out->level == 0 &&
+			    json_get_int(j, -1, "data.card.level_info.current_level", &v))
+				out->level = (int)v;
+			if (out->follower < 0) {
+				if (json_get_int(j, -1, "data.follower", &v) ||
+				    json_get_int(j, -1, "data.card.fans", &v))
+					out->follower = v;
+			}
+			if (out->following < 0 &&
+			    json_get_int(j, -1, "data.card.attention", &v))
+				out->following = v;
+			if (out->likes < 0 && json_get_int(j, -1, "data.like_num", &v))
+				out->likes = v;
+			json_free(j);
+			free(body);
+		}
+	}
+	return out->name[0] ? 0 : -1;
+}
+
+int bili_space_masterpiece(int64_t mid, BiliVideo *out, int max, int *count) {
+	*count = 0;
+	char midstr[24], url[256];
+	i64_to_str(mid, midstr);
+	snprintf(url, sizeof(url),
+	         "https://api.bilibili.com/x/space/masterpiece?vmid=%s", midstr);
+	char *body = NULL;
+	Json *j = api_get(url, &body);
+	if (!j) return -1;
+	int arr = json_find(j, -1, "data");
+	int n = json_arr_len(j, arr);
+	for (int i = 0; i < n && *count < max; i++) {
+		int el = json_arr_at(j, arr, i);
+		if (el < 0) continue;
+		BiliVideo *v = &out[*count];
+		parse_video_item(j, el, v, false);
+		if (!v->mid) v->mid = mid;
+		if (v->bvid[0] && v->title[0]) (*count)++;
+	}
+	json_free(j);
+	free(body);
+	return 0;
+}
+
+static int parse_space_vlist(const Json *j, int arr, int64_t mid,
+                             BiliVideo *out, int max, int *count, int *total) {
+	int n = json_arr_len(j, arr);
+	if (total) {
+		int64_t t = 0;
+		if (json_get_int(j, -1, "data.page.count", &t)) *total = (int)t;
+	}
+	for (int i = 0; i < n && *count < max; i++) {
+		int el = json_arr_at(j, arr, i);
+		if (el < 0) continue;
+		BiliVideo *v = &out[*count];
+		memset(v, 0, sizeof(*v));
+		v->views = -1;
+		v->mid = mid;
+		json_get_str(j, el, "bvid", v->bvid, sizeof(v->bvid));
+		json_get_int(j, el, "aid", &v->aid);
+		json_get_str(j, el, "title", v->title, sizeof(v->title));
+		strip_html(v->title);
+		json_get_str(j, el, "pic", v->pic, sizeof(v->pic));
+		fix_pic_url(v->pic, sizeof(v->pic));
+		json_get_str(j, el, "author", v->author, sizeof(v->author));
+		int64_t m = 0, play = -1;
+		if (json_get_int(j, el, "mid", &m) && m) v->mid = m;
+		if (json_get_int(j, el, "play", &play)) v->views = play;
+		char len[24] = {0};
+		if (json_get_str(j, el, "length", len, sizeof(len)))
+			v->duration = parse_duration(len);
+		if (v->bvid[0] && v->title[0]) (*count)++;
+	}
+	return 0;
+}
+
+int bili_space_videos(int64_t mid, int page, BiliVideo *out, int max,
+                      int *count, int *total) {
+	*count = 0;
+	if (total) *total = 0;
+	char midstr[24], pnstr[16];
+	i64_to_str(mid, midstr);
+	snprintf(pnstr, sizeof(pnstr), "%d", page);
+	char url[1024];
+	char *body = NULL;
+	Json *j = NULL;
+
+	if (s_mixin[0] || fetch_nav() == 0) {
+		/* web_location 必须参与 WBI 签名,否则该接口直接 412 */
+		const char *keys[] = { "mid", "order", "pn", "ps", "web_location" };
+		const char *vals[] = { midstr, "pubdate", pnstr, "20", "1550101" };
+		char query[768];
+		if (wbi_sign(keys, vals, 5, s_mixin, net_now(),
+		             query, sizeof(query)) == 0) {
+			snprintf(url, sizeof(url),
+			         "https://api.bilibili.com/x/space/wbi/arc/search?%s", query);
+			j = api_get(url, &body);
+		}
+	}
+	if (!j) {
+		snprintf(url, sizeof(url),
+		         "https://api.bilibili.com/x/space/arc/search?"
+		         "mid=%s&pn=%s&ps=20&order=pubdate", midstr, pnstr);
+		j = api_get(url, &body);
+	}
+	if (!j) return -1;
+	int arr = json_find(j, -1, "data.list.vlist");
+	parse_space_vlist(j, arr, mid, out, max, count, total);
+	json_free(j);
+	free(body);
+	return 0;
+}
+
+int bili_follow(int64_t mid, bool follow) {
+	if (!s_logged_in) {
+		snprintf(s_last_err, sizeof(s_last_err), "未登录");
+		return -1;
+	}
+	const char *csrf = net_get_cookie("bili_jct");
+	if (!csrf || !csrf[0]) {
+		snprintf(s_last_err, sizeof(s_last_err),
+		         "缺少 bili_jct,见 README");
+		return -1;
+	}
+	char midstr[24];
+	i64_to_str(mid, midstr);
+	const char *keys[] = { "fid", "act", "re_src", "csrf" };
+	const char *vals[] = { midstr, follow ? "1" : "2", "11", csrf };
+	HttpResponse res;
+	if (net_post_fields("https://api.bilibili.com/x/relation/modify",
+	                    keys, vals, 4, &res) != 0) {
+		snprintf(s_last_err, sizeof(s_last_err), "网络失败 step%d",
+		         g_net_last_step);
+		return -1;
+	}
+	int rc = -1;
+	if (res.status != 200) {
+		snprintf(s_last_err, sizeof(s_last_err), "HTTP %d", res.status);
+	} else if (!res.data) {
+		snprintf(s_last_err, sizeof(s_last_err), "空响应");
+	} else {
+		Json *j = json_parse(res.data, res.len);
+		if (!j) {
+			snprintf(s_last_err, sizeof(s_last_err), "响应解析失败");
+		} else {
+			int64_t code = -1;
+			json_get_int(j, -1, "code", &code);
+			if (code == 0) {
+				rc = 0;
+			} else {
+				char m[80] = {0};
+				json_get_str(j, -1, "message", m, sizeof(m));
+				snprintf(s_last_err, sizeof(s_last_err), "%ld %s",
+				         (long)code, m[0] ? m : "(无描述)");
+			}
+			json_free(j);
+		}
+	}
+	net_response_free(&res);
+	printf(rc == 0 ? "follow %s ok\n" : "follow %s FAILED\n",
+	       follow ? "on" : "off");
+	return rc;
+}
+
+int bili_video_owner(const char *bvid, int64_t *mid, char *name, size_t namelen) {
+	if (!bvid || !bvid[0]) return -1;
+	char url[256];
+	if (bvid[0] == 'a' && bvid[1] == 'v')
+		snprintf(url, sizeof(url),
+		         "https://api.bilibili.com/x/web-interface/view?aid=%s", bvid + 2);
+	else
+		snprintf(url, sizeof(url),
+		         "https://api.bilibili.com/x/web-interface/view?bvid=%s", bvid);
+	char *body = NULL;
+	Json *j = api_get(url, &body);
+	if (!j) return -1;
+	bool ok = json_get_int(j, -1, "data.owner.mid", mid);
+	if (ok && name && namelen)
+		json_get_str(j, -1, "data.owner.name", name, namelen);
+	json_free(j);
+	free(body);
+	return ok ? 0 : -1;
 }
 
 /* ---------- 扫码登录 ---------- */

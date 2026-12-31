@@ -25,7 +25,7 @@
 #include "ui.h"   /* printf 要经 ui_printf 才进得了调试台环形缓冲 */
 
 #define THUMB_CACHE_DIR "sdmc:/3ds/3danmu/thumbs"
-#define SLOTS    20
+#define SLOTS    32
 #define TEX_W    128
 #define TEX_H    64
 
@@ -73,6 +73,7 @@ static u64 s_t_start;
 static bool s_t_done;
 
 static void cache_scan_kick(void);   /* 定义在下面的缓存小节里 */
+static void avatar_free(void);       /* 定义在下面的头像小节里 */
 /* 清缓存的后台线程。声明放这儿:thumb_exit 在下面就要收它,
  * 而定义在缓存那一节(和 thumb_cache_clear 放一起看得清) */
 static Thread s_clr_th;
@@ -94,6 +95,7 @@ void thumb_init(void) {
 
 void thumb_exit(void) {
 	thumb_stop();
+	avatar_free();
 	/* 清理线程在做文件系统调用,而 main 返回后运行时会把 fs 拆掉 */
 	thread_reap(&s_clr_th, 5000000000ULL, "thumb clear");
 	/* 缓存扫描线程已删除(见上面那段说明),这里不再需要收它 */
@@ -354,6 +356,7 @@ typedef struct {
 	AVPacket *pkt;
 	struct SwsContext *sws;
 	int sws_w, sws_h, sws_fmt;   /* sws 建表所依据的源参数 */
+	int sws_dw, sws_dh;          /* 目标尺寸(封面/头像共用同一套解码) */
 	bool bad;                    /* 初始化失败过,不再重试 */
 	u8 cbuf[24 * 1024];          /* 读缓存文件用(线程私有,别放栈上) */
 } JpegDec;
@@ -387,8 +390,9 @@ fail:
 	return false;
 }
 
-static bool decode_jpeg_to_stage(JpegDec *jd, const u8 *data, size_t len,
-                                 u16 *dst) {
+static bool decode_jpeg_to_rgb565(JpegDec *jd, const u8 *data, size_t len,
+                                  u16 *dst, int dst_w, int dst_h,
+                                  int stride_bytes) {
 	if (!jd_init(jd)) return false;
 	/* 复用上下文:每张图之间必须清空内部状态,否则残留会影响下一张 */
 	avcodec_flush_buffers(jd->c);
@@ -396,22 +400,25 @@ static bool decode_jpeg_to_stage(JpegDec *jd, const u8 *data, size_t len,
 	jd->pkt->data = (u8 *)data;      /* 只读引用,不接管所有权 */
 	jd->pkt->size = (int)len;
 	bool ok = false;
-	uint8_t *dstp[1] = { (uint8_t *)dst };   /* 提到 goto 之前声明 */
-	int stride[1] = { TEX_W * 2 };
+	uint8_t *dstp[1] = { (uint8_t *)dst };
+	int stride[1] = { stride_bytes };
 	if (avcodec_send_packet(jd->c, jd->pkt) < 0) goto out;
 	if (avcodec_receive_frame(jd->c, jd->fr) < 0) goto out;
 
-	/* 源参数变了才重建缩放表(实际上封面尺寸固定,一次都不会重建) */
+	/* 源/目标参数变了才重建缩放表 */
 	if (!jd->sws || jd->sws_w != jd->fr->width ||
-	    jd->sws_h != jd->fr->height || jd->sws_fmt != jd->fr->format) {
+	    jd->sws_h != jd->fr->height || jd->sws_fmt != jd->fr->format ||
+	    jd->sws_dw != dst_w || jd->sws_dh != dst_h) {
 		if (jd->sws) sws_freeContext(jd->sws);
 		jd->sws = sws_getContext(
 			jd->fr->width, jd->fr->height, (enum AVPixelFormat)jd->fr->format,
-			THUMB_W, THUMB_H, AV_PIX_FMT_RGB565LE,
+			dst_w, dst_h, AV_PIX_FMT_RGB565LE,
 			SWS_FAST_BILINEAR, NULL, NULL, NULL);
 		jd->sws_w = jd->fr->width;
 		jd->sws_h = jd->fr->height;
 		jd->sws_fmt = jd->fr->format;
+		jd->sws_dw = dst_w;
+		jd->sws_dh = dst_h;
 	}
 	if (!jd->sws) goto out;
 	sws_scale(jd->sws, (const uint8_t * const *)jd->fr->data,
@@ -421,6 +428,12 @@ out:
 	jd->pkt->data = NULL;
 	jd->pkt->size = 0;
 	return ok;
+}
+
+static bool decode_jpeg_to_stage(JpegDec *jd, const u8 *data, size_t len,
+                                 u16 *dst) {
+	return decode_jpeg_to_rgb565(jd, data, len, dst, THUMB_W, THUMB_H,
+	                             TEX_W * 2);
 }
 
 static void loader_main(void *arg) {
@@ -527,6 +540,99 @@ static void loader_main(void *arg) {
 		svcSleepThread(1 * 1000 * 1000LL);
 	}
 	jd_free(&jd);   /* 本页封面拉完才释放,不是每张一次 */
+}
+
+/* ---------- UP 主头像(64x64) ---------- */
+#define AVATAR_SZ 64
+static C3D_Tex s_av_tex;
+static bool s_av_tex_ok;
+static Tex3DS_SubTexture s_av_sub;
+static C2D_Image s_av_img;
+static u16 *s_av_stage;
+static volatile int s_av_state;      /* 0 无 / 1 下载中 / 2 就绪 / 3 已上传 / 4 失败 */
+static char s_av_url[256];
+
+static void avatar_free(void) {
+	if (s_av_stage) { linearFree(s_av_stage); s_av_stage = NULL; }
+	if (s_av_tex_ok) { C3D_TexDelete(&s_av_tex); s_av_tex_ok = false; }
+	s_av_state = 0;
+	s_av_url[0] = 0;
+}
+void thumb_avatar_reset(void) { avatar_free(); }
+
+void thumb_avatar_prepare(const char *url) {
+	if (!url || !url[0]) return;
+	if ((s_av_state == 2 || s_av_state == 3) && !strcmp(s_av_url, url)) return;
+	if (!s_av_stage)
+		s_av_stage = (u16 *)linearAlloc(AVATAR_SZ * AVATAR_SZ * 2);
+	if (!s_av_stage) { s_av_state = 4; return; }
+	snprintf(s_av_url, sizeof(s_av_url), "%s", url);
+	s_av_state = 1;
+
+	char u[300];
+	if (!strncmp(url, "https://", 8))
+		snprintf(u, sizeof(u), "http://%.215s@%dw_%dh_1c.jpg",
+		         url + 8, AVATAR_SZ, AVATAR_SZ);
+	else
+		snprintf(u, sizeof(u), "%.223s@%dw_%dh_1c.jpg",
+		         url, AVATAR_SZ, AVATAR_SZ);
+
+	HttpResponse res;
+	int r = net_get_img(u, &res);
+	if (r != 0 || res.status != 200) {
+		if (r == 0) net_response_free(&res);
+		snprintf(u, sizeof(u), "%.223s@%dw_%dh_1c.jpg",
+		         url, AVATAR_SZ, AVATAR_SZ);
+		r = net_get_img(u, &res);
+	}
+	bool ok = false;
+	if (r == 0 && res.status == 200 && res.data && res.len > 4) {
+		JpegDec jd;
+		memset(&jd, 0, sizeof(jd));
+		ok = decode_jpeg_to_rgb565(&jd, (const u8 *)res.data, res.len,
+		                           s_av_stage, AVATAR_SZ, AVATAR_SZ,
+		                           AVATAR_SZ * 2);
+		jd_free(&jd);
+	}
+	if (r == 0) net_response_free(&res);
+	if (ok) {
+		GSPGPU_FlushDataCache(s_av_stage, AVATAR_SZ * AVATAR_SZ * 2);
+		__dmb();
+		s_av_state = 2;
+	} else {
+		s_av_state = 4;
+	}
+}
+
+const C2D_Image *thumb_avatar_get(void) {
+	if (s_av_state == 2) {
+		if (!s_av_tex_ok) {
+			if (!C3D_TexInit(&s_av_tex, AVATAR_SZ, AVATAR_SZ, GPU_RGB565)) {
+				s_av_state = 4;
+				return NULL;
+			}
+			C3D_TexSetFilter(&s_av_tex, GPU_LINEAR, GPU_LINEAR);
+			s_av_tex_ok = true;
+		}
+		C3D_SyncDisplayTransfer(
+			(u32 *)s_av_stage, GX_BUFFER_DIM(AVATAR_SZ, AVATAR_SZ),
+			(u32 *)s_av_tex.data, GX_BUFFER_DIM(AVATAR_SZ, AVATAR_SZ),
+			(GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(1) |
+			 GX_TRANSFER_RAW_COPY(0) |
+			 GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB565) |
+			 GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) |
+			 GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO)));
+		s_av_sub.width = AVATAR_SZ;
+		s_av_sub.height = AVATAR_SZ;
+		s_av_sub.left = 0.0f;
+		s_av_sub.right = 1.0f;
+		s_av_sub.top = 1.0f;
+		s_av_sub.bottom = 0.0f;
+		s_av_img.tex = &s_av_tex;
+		s_av_img.subtex = &s_av_sub;
+		s_av_state = 3;
+	}
+	return (s_av_state == 3) ? &s_av_img : NULL;
 }
 
 /* ---------- 对外(主线程) ---------- */

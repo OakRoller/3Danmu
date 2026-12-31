@@ -18,10 +18,14 @@
 #include "net.h"
 #include "bili.h"
 #include "player.h"
+#include "space.h"
+#include "cache.h"
+#include "cache_ui.h"
 #include "thread_util.h"
 #include "danmaku.h"
 #include "ime.h"
 #include "settings.h"
+#include "keymap.h"
 #include "thumb.h"
 #include "subtitle.h"
 #include "tls.h"
@@ -74,6 +78,9 @@ static int  s_page = 1;
 static int  s_page_end = 0;
 static ListMode s_mode = MODE_RECOMMEND;   /* 默认进推荐(和官方 App 一致) */
 static int s_pending_mode = -1;   /* 登录界面里点了频道:退出后切过去 */
+static int64_t s_space_mid = 0;   /* 播放页点了 UP 主后待进入的空间 */
+static char s_space_name_hint[64] = "";
+static bool s_busy_space = false; /* 从空间进入播放:加载时上屏保持空间页 */
 static int s_hl_mode = -1;        /* 高亮覆盖:点击后立刻亮新的(-1=跟随 s_mode) */
 static char s_keyword[128] = {0};
 static char s_status[192] = "";
@@ -107,6 +114,10 @@ static const char *qn_name(int qn) { return qn == QN_480 ? "480P" : "360P"; }
 static int qn_next(int qn) { return qn == QN_480 ? QN_360 : QN_480; }
 static bool g_force_sw = false;     /* 设置:强制软解 */
 static bool s_in_settings = false;  /* 当前在设置页 */
+static bool s_in_keys = false;      /* 当前在按键设置子页 */
+static int  s_key_rec = -1;         /* 正在录制的动作下标;-1 = 未录制 */
+static u32  s_rec_mask = 0;         /* 录制中累积的按键组合 */
+static char s_key_msg[64] = "";     /* 录制状态提示 */
 static bool s_debug_ui = false;
 
 /* 下屏 console 只支持 ASCII:log 打英文,中文状态只画在上屏 */
@@ -193,14 +204,16 @@ static void load_list(void) {
 		/* 退避 0.8s / 1.6s:两次之间不留间隔的话,失败往往只是重复一遍 */
 		bool give_up = false;
 		char m[96];
-		snprintf(m, sizeof(m), "加载失败,重试中 %d/%d(B 放弃)",
-		         attempt + 2, LIST_RETRY_MAX);
+		snprintf(m, sizeof(m), "加载失败,重试中 %d/%d(%s 放弃)",
+		         attempt + 2, LIST_RETRY_MAX, keymap_label(KM_BACK));
 		u64 t0 = osGetTime();
 		u32 wait_ms = 800u * (u32)(attempt + 1);
 		while (osGetTime() - t0 < wait_ms) {
 			/* 这是我们自己的子循环,一帧扫一次输入 —— 和登录页同一套规矩 */
 			hidScanInput();
-			if (hidKeysDown() & KEY_B) { give_up = true; break; }
+			if (keymap_pressed(KM_BACK, hidKeysDown(), hidKeysHeld())) {
+				give_up = true; break;
+			}
 			if (net_is_shutting_down() || aptShouldClose()) { give_up = true; break; }
 			busy_frame(m);
 		}
@@ -239,8 +252,9 @@ static void load_list(void) {
 	} else if (r != 0) {
 		s_count = 0;
 		char sbuf[160];
-		snprintf(sbuf, sizeof(sbuf), "加载失败 %s(A 重试 / B 返回)",
-		         bili_last_error());
+		snprintf(sbuf, sizeof(sbuf), "加载失败 %s(%s 重试 / %s 返回)",
+		         bili_last_error(), keymap_label(KM_PLAY),
+		         keymap_label(KM_BACK));
 		set_status(sbuf, "load failed, A=retry B=back");
 		snprintf(s_busy, sizeof(s_busy), "加载失败:%s", bili_last_error());
 	} else {
@@ -374,14 +388,19 @@ static void draw_list(void) {
 }
 
 typedef struct {
-	bool login, settings, hist, fav, popular, recommend;
+	bool login, settings, hist, fav, popular, recommend, search, cache;
 } ListActions;
 
-static void draw_bottom_list(bool touched, float tx, float ty, ListActions *act) {
+static void draw_bottom_list(bool touched, bool holding, bool released,
+                             float tx, float ty, ListActions *act) {
 	ui_begin_bottom();
 	ui_text(10, 4, UI_SHARP, UI_COL_TEXT, bili_logged_in() ? "已登录" : "未登录");
-	if (s_count == 0)
-		ui_text(108, 4, UI_SHARP, UI_COL_ACCENT, "加载失败?按 A 重试");
+	if (s_count == 0) {
+		char retry[64];
+		snprintf(retry, sizeof(retry), "加载失败?按 %s 重试",
+		         keymap_label(KM_PLAY));
+		ui_text(108, 4, UI_SHARP, UI_COL_ACCENT, retry);
+	}
 	{	/* 底部状态条:在做什么 + 总进度 */
 		int done = 0, total = 0;
 		bool busy = thumb_progress(&done, &total);
@@ -397,44 +416,79 @@ static void draw_bottom_list(bool touched, float tx, float ty, ListActions *act)
 			ui_text_z(18, 210, 0.55f, UI_SHARP, UI_COL_WHITE, pbuf);
 		} else {
 			/* 空闲时兼作按键说明(别再单画一行,会和条重叠——踩过) */
-			ui_text_z(18, 210, 0.55f, UI_SHARP, UI_COL_DIM,
-			          s_count ? "A播放 Y搜索 ZL/ZR换频道 L/R翻页"
-			                  : "等待加载(A 重试)");
+			char hint[128];
+			if (s_count)
+				snprintf(hint, sizeof(hint), "%s播放 %s搜索 %s/%s换频道 %s/%s翻页",
+				         keymap_label(KM_PLAY), keymap_label(KM_SEARCH),
+				         keymap_label(KM_CH_PREV), keymap_label(KM_CH_NEXT),
+				         keymap_label(KM_PREV), keymap_label(KM_NEXT));
+			else
+				snprintf(hint, sizeof(hint), "等待加载(%s 重试)",
+				         keymap_label(KM_PLAY));
+			ui_text_z(18, 210, 0.55f, UI_SHARP, UI_COL_DIM, hint);
 		}
 	}
-	/* 搜索/翻页没有按钮:Y 搜索、L/R 翻页(状态条有提示)。
-	 * 高亮 = s_hl_mode(点击后立刻切过去,连扫码登录期间也跟着走),
-	 * 未设置时跟随实际频道 s_mode */
+	/* 可滚动按钮面板:4 行 x 2 列(推荐/热门/历史/收藏/搜索/设置/缓存/登录)。
+	 * 触摸拖动滚动,松手判定点按;右侧滚动条,底部状态条固定。 */
+	static float bl_scroll = 0.0f, bl_y0 = 0.0f, bl_s0 = 0.0f;
+	static float bl_moved = 0.0f, bl_lx = 0.0f, bl_ly = 0.0f;
+	static bool bl_drag = false;
+	const float BL_Y = 30.0f, BL_H = 168.0f, BL_ROW = 46.0f;
+	const float BL_MAX = 10.0f;
+	bool bl_click = false;
+	if (touched && ty >= BL_Y && ty < BL_Y + BL_H) {
+		bl_y0 = ty; bl_s0 = bl_scroll; bl_moved = 0;
+		bl_drag = true; bl_lx = tx; bl_ly = ty;
+	}
+	if (holding && bl_drag) {
+		bl_lx = tx; bl_ly = ty;
+		float dy = ty - bl_y0;
+		float ady = dy < 0 ? -dy : dy;
+		if (ady > bl_moved) bl_moved = ady;
+		bl_scroll = bl_s0 - dy;
+	}
+	if (!holding) {
+		if (released && bl_drag && bl_moved < 8.0f) bl_click = true;
+		bl_drag = false;
+	}
+	if (bl_scroll < 0) bl_scroll = 0;
+	if (bl_scroll > BL_MAX) bl_scroll = BL_MAX;
+
 	int hl = (s_hl_mode >= 0) ? s_hl_mode : (int)s_mode;
-	if (ui_button(10, 32, 145, 40, "推荐",
-	              hl == MODE_RECOMMEND ? UI_COL_ACCENT : UI_COL_SEL,
-	              touched, tx, ty)) {
-		act->recommend = true;
-		s_hl_mode = MODE_RECOMMEND;
+	ui_clip(0, BL_Y, 314, BL_H);
+	#define MB(x, ry, label, bg) \
+		ui_button((x), BL_Y + (ry) - bl_scroll, 145, 40, (label), (bg), \
+		          bl_click, bl_lx, bl_ly)
+	if (MB(10, 0, "推荐",
+	       hl == MODE_RECOMMEND ? UI_COL_ACCENT : UI_COL_SEL)) {
+		act->recommend = true; s_hl_mode = MODE_RECOMMEND;
 	}
-	if (ui_button(165, 32, 145, 40, "热门",
-	              hl == MODE_POPULAR ? UI_COL_ACCENT : UI_COL_SEL,
-	              touched, tx, ty)) {
-		act->popular = true;
-		s_hl_mode = MODE_POPULAR;
+	if (MB(165, 0, "热门",
+	       hl == MODE_POPULAR ? UI_COL_ACCENT : UI_COL_SEL)) {
+		act->popular = true; s_hl_mode = MODE_POPULAR;
 	}
-	if (ui_button(10, 80, 145, 40, "历史",
-	              hl == MODE_HISTORY ? UI_COL_ACCENT : UI_COL_SEL,
-	              touched, tx, ty)) {
-		act->hist = true;
-		s_hl_mode = MODE_HISTORY;
+	if (MB(10, BL_ROW, "历史",
+	       hl == MODE_HISTORY ? UI_COL_ACCENT : UI_COL_SEL)) {
+		act->hist = true; s_hl_mode = MODE_HISTORY;
 	}
-	if (ui_button(165, 80, 145, 40, "收藏",
-	              hl == MODE_FAV ? UI_COL_ACCENT : UI_COL_SEL,
-	              touched, tx, ty)) {
-		act->fav = true;
-		s_hl_mode = MODE_FAV;
+	if (MB(165, BL_ROW, "收藏",
+	       hl == MODE_FAV ? UI_COL_ACCENT : UI_COL_SEL)) {
+		act->fav = true; s_hl_mode = MODE_FAV;
 	}
-	if (ui_button(10, 128, 145, 40, "设置", UI_COL_SEL, touched, tx, ty))
-		act->settings = true;
-	if (ui_button(165, 128, 145, 40, bili_logged_in() ? "注销" : "扫码登录",
-	              UI_COL_SEL, touched, tx, ty))
-		act->login = true;
+	if (MB(10, BL_ROW * 2, "搜索", UI_COL_SEL)) act->search = true;
+	if (MB(165, BL_ROW * 2, "设置", UI_COL_SEL)) act->settings = true;
+	if (MB(10, BL_ROW * 3, "缓存", UI_COL_SEL)) act->cache = true;
+	if (MB(165, BL_ROW * 3, bili_logged_in() ? "注销" : "扫码登录",
+	       UI_COL_SEL)) act->login = true;
+	#undef MB
+	ui_unclip();
+	if (BL_MAX > 0) {
+		ui_rect(314, BL_Y, 4, BL_H, C2D_Color32(0x30, 0x30, 0x3C, 0xFF));
+		float bh = BL_H * BL_H / (BL_ROW * 4 - 6);
+		if (bh < 16.0f) bh = 16.0f;
+		ui_rect(314, BL_Y + (BL_H - bh) * (bl_scroll / BL_MAX),
+		        4, bh, UI_COL_ACCENT);
+	}
 }
 
 /* ---------- 设置页 ----------
@@ -445,9 +499,11 @@ static void draw_bottom_list(bool touched, float tx, float ty, ListActions *act)
  * 说明文字要**预先折好行**:上屏可用宽度 384px,汉字在清晰档约 18px 一个,
  * 一行放得下 20 个左右。自动折行要按字宽逐字量,而这些文字是写死的,
  * 写的时候折一次比每帧算一次划算。 */
-enum { SET_DANMAKU, SET_QN, SET_DECODE, SET_CACHE, SET_DEBUG, SET_BACK, SET_N };
+enum { SET_DANMAKU, SET_QN, SET_DECODE, SET_CACHE, SET_DEBUG, SET_KEYS,
+       SET_BACK, SET_N };
 
-static void settings_rows(UiRow *r, char *cachebuf, size_t cbn) {
+static void settings_rows(UiRow *r, char *cachebuf, size_t cbn,
+                          char *backbuf, size_t bbn) {
 	if (thumb_cache_clearing())
 		/* 带上百分比:光一句「清理中…」分不出是在干活还是卡住了,
 		 * 而缓存里几千个文件时它本来就要转好一会儿 */
@@ -469,14 +525,168 @@ static void settings_rows(UiRow *r, char *cachebuf, size_t cbn) {
 	r[SET_DEBUG]   = (UiRow){ "调试台", NULL,
 		"切到全屏日志页。\n记录最近 400 行:网络请求、\n解码状态、错误码。\n"
 		"出问题时把它拍下来,\n比任何文字描述都有用。\n手指拖动滚动,双击退出。" };
-	r[SET_BACK]    = (UiRow){ "返回", NULL, "回到视频列表。\nB 键同样可以。" };
+	r[SET_KEYS]    = (UiRow){ "按键设置", NULL,
+		"配置所有实体按键。\n点按动作后录制按键组合,\n每行右侧可单独重置。" };
+	snprintf(backbuf, bbn, "回到视频列表。\n%s 键同样可以。",
+	         keymap_label(KM_BACK));
+	r[SET_BACK]    = (UiRow){ "返回", NULL, backbuf };
+}
+
+/* ---------- 按键设置子页 ----------
+ * 下屏自绘:每行 = 动作名 + 当前组合 + 独立「重置」按钮。
+ * 支持拖动滚动;点按主区域进入录制,点右侧重置只恢复该动作默认值。 */
+static float s_ks_scroll = 0.0f, s_ks_y0 = 0.0f, s_ks_s0 = 0.0f;
+static float s_ks_moved = 0.0f, s_ks_lx = 0.0f, s_ks_ly = 0.0f;
+static bool  s_ks_drag = false;
+
+static void key_settings_ui_reset(void) {
+	s_ks_scroll = 0.0f;
+	s_ks_drag = false;
+	s_ks_moved = 0.0f;
+}
+
+static void draw_key_settings(bool touched, bool holding, bool released,
+                              float tx, float ty) {
+	const float LX = 6.0f, LW = 308.0f, LY = 26.0f, LH = 182.0f;
+	const float RX = 240.0f, RW = 74.0f;
+	const int n = KM_COUNT + 1;   /* 最后一行:返回设置 */
+	float th = ui_text_height(UI_SHARP);
+	float rowh = th + 16.0f;
+	float maxs = (float)n * rowh - LH;
+	if (maxs < 0) maxs = 0;
+
+	/* 上屏说明 */
+	if (s_key_rec >= 0) {
+		char body[192];
+		if (s_rec_mask) {
+			char kb[64];
+			keymap_format(s_rec_mask, kb, sizeof(kb));
+			snprintf(body, sizeof(body),
+			         "录制中:%s\n松开全部按键后确认。\n点下屏可取消。", kb);
+		} else if (s_key_msg[0]) {
+			snprintf(body, sizeof(body), "%s\n请按下按键组合,松开确认。\n点下屏可取消。",
+			         s_key_msg);
+		} else {
+			snprintf(body, sizeof(body),
+			         "请按下要绑定的按键组合。\n可同时按多个键;\n松开全部按键后确认。\n点下屏可取消。");
+		}
+		ui_help_draw(keymap_action_name(s_key_rec), body, NULL, NULL);
+	} else {
+		ui_help_draw("按键设置",
+		             "点按某行进入录制状态,\n按下按键组合后松开确认。\n"
+		             "每行右侧「重置」恢复该项默认。\n支持单键与组合键。",
+		             NULL, NULL);
+	}
+	if (ui_console_active()) return;
+
+	/* 触控拖动 + 点按 */
+	if (touched) {
+		s_ks_moved = 0.0f;
+		s_ks_y0 = ty;
+		s_ks_s0 = s_ks_scroll;
+		s_ks_drag = (ty >= LY && ty < LY + LH);
+		s_ks_lx = tx;
+		s_ks_ly = ty;
+	}
+	if (holding) {
+		s_ks_lx = tx;
+		s_ks_ly = ty;
+		float dy = ty - s_ks_y0;
+		float ady = dy < 0 ? -dy : dy;
+		if (ady > s_ks_moved) s_ks_moved = ady;
+		if (s_ks_drag) s_ks_scroll = s_ks_s0 - dy;
+	}
+	if (!holding) s_ks_drag = false;
+	if (s_ks_scroll < 0) s_ks_scroll = 0;
+	if (s_ks_scroll > maxs) s_ks_scroll = maxs;
+
+	int hit_action = -1, hit_reset = -1, hit_back = 0;
+	if (released && s_ks_moved < 8.0f &&
+	    s_ks_ly >= LY && s_ks_ly < LY + LH) {
+		int idx = (int)((s_ks_ly - LY + s_ks_scroll) / rowh);
+		if (idx >= 0 && idx < n) {
+			if (idx < KM_COUNT) {
+				if (s_ks_lx >= RX && s_ks_lx < RX + RW) hit_reset = idx;
+				else if (s_ks_lx >= LX && s_ks_lx < RX - 4) hit_action = idx;
+			} else {
+				hit_back = 1;
+			}
+		}
+	}
+
+	ui_begin_bottom();
+	ui_rect(0, 0, 320, 22, UI_COL_ACCENT);
+	ui_text(8, (22.0f - th) / 2.0f, UI_SHARP, UI_COL_WHITE, "按键设置");
+	ui_clip(LX, LY, LW, LH);
+	int first = (int)(s_ks_scroll / rowh);
+	if (first < 0) first = 0;
+	for (int i = first; i < n; i++) {
+		float y = (float)(int)(LY + i * rowh - s_ks_scroll);
+		if (y >= LY + LH) break;
+		float h = rowh - 2.0f;
+		float ty2 = y + (h - th) / 2.0f;
+		if (i < KM_COUNT) {
+			bool recrow = (s_key_rec == i);
+			ui_rect(LX, y, RX - 4 - LX, h,
+			        recrow ? UI_COL_ACCENT : UI_COL_SEL);
+			ui_text(LX + 8, ty2, UI_SHARP, UI_COL_TEXT,
+			        keymap_action_name(i));
+			ui_text_clipped(108, ty2, UI_SHARP, UI_COL_WHITE,
+			                keymap_label(i), 118);
+			ui_rect(RX, y, RW, h, UI_COL_SEL);
+			float rw = ui_text_width("重置", UI_SHARP);
+			ui_text(RX + (RW - rw) / 2.0f, ty2, UI_SHARP,
+			        UI_COL_ACCENT, "重置");
+		} else {
+			ui_rect(LX, y, LW, h, UI_COL_SEL);
+			ui_text(LX + 8, ty2, UI_SHARP, UI_COL_TEXT, "返回设置");
+		}
+	}
+	ui_unclip();
+
+	{
+		char hint[96];
+		snprintf(hint, sizeof(hint), "点按录制  右侧重置  %s 返回",
+		         keymap_label(KM_BACK));
+		ui_text_clipped(8, 214, UI_SHARP, UI_COL_DIM, hint, 304);
+	}
+	if (s_key_rec >= 0) {
+		ui_rect(0, 208, 320, 32, UI_COL_ACCENT);
+		char prompt[192];
+		if (s_rec_mask) {
+			char kb[64];
+			keymap_format(s_rec_mask, kb, sizeof(kb));
+			snprintf(prompt, sizeof(prompt), "录制中:%s (松开确认 / 点屏取消)", kb);
+		} else if (s_key_msg[0]) {
+			snprintf(prompt, sizeof(prompt), "%s (点屏取消)", s_key_msg);
+		} else {
+			snprintf(prompt, sizeof(prompt),
+			         "录制中: 按下按键组合 (松开确认 / 点屏取消)");
+		}
+		ui_text_clipped(8, 214, UI_SHARP, UI_COL_WHITE, prompt, 304);
+	}
+
+	if (hit_reset >= 0) {
+		keymap_reset_action(hit_reset);
+	} else if (hit_action >= 0) {
+		s_key_rec = hit_action;
+		s_rec_mask = 0;
+		s_key_msg[0] = 0;
+	} else if (hit_back) {
+		s_in_keys = false;
+	}
 }
 
 static void draw_settings(bool touched, bool holding, bool released,
                           float tx, float ty) {
+	if (s_in_keys) {
+		draw_key_settings(touched, holding, released, tx, ty);
+		return;
+	}
 	UiRow rows[SET_N];
 	char cachebuf[32];
-	settings_rows(rows, cachebuf, sizeof(cachebuf));
+	char backbuf[64];
+	settings_rows(rows, cachebuf, sizeof(cachebuf), backbuf, sizeof(backbuf));
 
 	/* 上屏:说明。没选中任何一项时给一段总览,别留空屏 */
 	int f = ui_list_focus();
@@ -510,6 +720,13 @@ static void draw_settings(bool touched, bool holding, bool released,
 	case SET_DEBUG:
 		/* 帧结束后再切:当帧内切会被 GPU 覆盖成花屏 */
 		s_debug_ui = true;
+		break;
+	case SET_KEYS:
+		s_in_keys = true;
+		s_key_rec = -1;
+		s_rec_mask = 0;
+		s_key_msg[0] = 0;
+		key_settings_ui_reset();
 		break;
 	case SET_BACK:
 		s_in_settings = false;
@@ -551,7 +768,7 @@ static void do_login(void) {
 		return;
 	}
 
-	printf("scan QR to log in, B to cancel\n");
+	printf("scan QR to log in, press back key to cancel\n");
 	s_pending_mode = -1;   /* 清掉上次残留,否则会污染本次结果 */
 	u64 last_poll = 0;
 	while (aptMainLoop()) {
@@ -559,7 +776,11 @@ static void do_login(void) {
 		 * (第二次 kDown 已经变 0),表现为下屏按钮完全点不动 */
 		hidScanInput();
 		u32 kd = hidKeysDown();
-		if (kd & KEY_B) { set_status("已取消登录", "login cancelled"); return; }
+		u32 kh = hidKeysHeld();
+		if (keymap_pressed(KM_BACK, kd, kh)) {
+			set_status("已取消登录", "login cancelled");
+			return;
+		}
 		touchPosition tp = { 0, 0 };
 		bool touched = (kd & KEY_TOUCH) != 0;
 		if (touched) hidTouchRead(&tp);
@@ -567,12 +788,21 @@ static void do_login(void) {
 		ui_begin();
 		ui_text(96, 8, UI_SHARP, UI_COL_TEXT, "手机 B 站 App 扫码登录");
 		ui_qr(qr, 200, 128, 4);
-		ui_text(104, 222, UI_SHARP, UI_COL_DIM, "B 取消 / 下屏可直接切换频道");
+		{
+			char hint[64];
+			snprintf(hint, sizeof(hint), "%s 取消 / 下屏可直接切换频道",
+			         keymap_label(KM_BACK));
+			ui_text_clipped(104, 222, UI_SHARP, UI_COL_DIM, hint, 216);
+		}
 		/* 下屏就是平时那张主页面(不另做界面):点哪个频道就切哪个,
 		 * 高亮跟着走,登录随之取消 */
 		ListActions act = { 0 };
+		bool l_held = (kh & KEY_TOUCH) != 0;
+		bool l_up = (hidKeysUp() & KEY_TOUCH) != 0;
+		touchPosition ltp = tp;
+		if (l_held) hidTouchRead(&ltp);
 		if (!ui_console_active())
-			draw_bottom_list(touched, tp.px, tp.py, &act);
+			draw_bottom_list(touched, l_held, l_up, ltp.px, ltp.py, &act);
 		ui_end();
 		if (act.popular || act.recommend || act.hist || act.fav) {
 			/* 历史/收藏仍需登录,登录未完成时点它们无意义 → 只接受热门/推荐 */
@@ -669,17 +899,19 @@ static int run_bg(int (*fn)(void *), void *arg, const char *msg) {
 		 * 办法是从外面把连接掐掉 —— net_cancel_streams 就是干这个的
 		 * (挂起和退出路径本来就在用它,是条验证过的路)。
 		 * 掐完那个阻塞调用会很快带着错误返回,于是这个循环自然结束。 */
-		if (!cancelling && (hidKeysDown() & KEY_B)) {
+		if (!cancelling && keymap_pressed(KM_BACK, hidKeysDown(), hidKeysHeld())) {
 			cancelling = true;
 			s_job_cancelled = true;
 			net_cancel_streams();
 		}
-		char m[96];
+		char m[112];
+		char cmsg[32];
+		snprintf(cmsg, sizeof(cmsg), "   (%s 取消)", keymap_label(KM_BACK));
 		/* 不换成「正在取消」:掐掉连接后阻塞调用几十毫秒内就带错误返回了,
-		 * 为这一瞬间换一句话,看着反倒像又开始干别的活。只收起 B 的提示 */
+		 * 为这一瞬间换一句话,看着反倒像又开始干别的活。只收起取消提示 */
 		if (msg[0]) snprintf(m, sizeof(m), "%s%s%s",
 		                     msg, dots[(osGetTime() / 300) % 4],
-		                     cancelling ? "" : "   (B 取消)");
+		                     cancelling ? "" : cmsg);
 		else m[0] = 0;      /* 空消息 = 界面照常,状态条不占用 */
 		busy_frame(m);
 		if (net_is_shutting_down() || aptShouldClose()) break;
@@ -690,6 +922,10 @@ static int run_bg(int (*fn)(void *), void *arg, const char *msg) {
 
 static void busy_frame(const char *msg) {
 	snprintf(s_busy, sizeof(s_busy), "%s", msg);
+	if (s_busy_space) {
+		space_draw_busy(msg);
+		return;
+	}
 	if (s_busy_minimal) {
 		/* 两屏都要画:少画一屏的话,GPU 的两个后台缓冲各留着一份旧内容,
 		 * 表现就是闪烁(这个坑在选集页和调试台那里已经踩过) */
@@ -706,7 +942,7 @@ static void busy_frame(const char *msg) {
 	draw_list();
 	if (!ui_console_active()) {
 		ListActions dummy = { 0 };
-		draw_bottom_list(false, 0, 0, &dummy);
+		draw_bottom_list(false, false, false, 0, 0, &dummy);
 	}
 	ui_end();
 }
@@ -790,6 +1026,8 @@ static void play_stream(BiliVideo *v, int64_t cid, const char *disp_title) {
 		return;
 	}
 	player_set_meta(v->aid, cid, v->bvid);
+	player_set_up(v->mid, v->author);
+	player_set_cache_meta(v->pic, v->duration);
 	/* 【每次开播都从存档重读弹幕开关】播放页里也能开关弹幕,而那个改动
 	 * 落在 player.c 的静态变量上,main.c 的 g_danmaku 并不知道。
 	 * 不重读的话,这里会拿一个过期的值把用户刚才的选择覆盖掉。
@@ -797,7 +1035,16 @@ static void play_stream(BiliVideo *v, int64_t cid, const char *disp_title) {
 	g_danmaku = settings_get("danmaku", g_danmaku ? 1 : 0) != 0;
 	player_set_prefs(g_danmaku, g_force_sw, used_qn);
 	s_busy[0] = 0;
+	s_space_mid = 0;
 	player_play(url, disp_title);
+	{
+		int64_t sm = player_take_space_mid();
+		if (sm > 0) {
+			s_space_mid = sm;
+			snprintf(s_space_name_hint, sizeof(s_space_name_hint), "%s",
+			         v->author ? v->author : "");
+		}
+	}
 	/* 【回列表前把状态条擦掉】播放器开流时借 busy_frame 写过「连接中」
 	 * 「载入视频」,那几个字一直留在 s_busy 里 —— 播放期间被视频盖着看
 	 * 不见,退出来才露出来,于是列表底下挂着一句早就做完的事。
@@ -809,9 +1056,8 @@ static void play_stream(BiliVideo *v, int64_t cid, const char *disp_title) {
 	sub_free();
 }
 
-static void play_selected(void) {
-	if (s_sel >= s_count) return;
-	BiliVideo *v = &s_list[s_sel];
+static void play_video_item(BiliVideo *v, bool from_list) {
+	if (!v) return;
 
 	/* 第一件事:停掉封面下载线程。
 	 * 它们是唯一绕过 net 串行锁的请求(net_get_img),留着的话
@@ -835,6 +1081,14 @@ static void play_selected(void) {
 			set_status(msg, "get cid failed (see console)");
 			snprintf(s_busy, sizeof(s_busy), "%s", msg);  /* 状态条留原因 */
 			return;
+		}
+	}
+	if (!v->mid) {
+		int64_t om = 0;
+		char on[64] = {0};
+		if (bili_video_owner(v->bvid, &om, on, sizeof(on)) == 0) {
+			v->mid = om;
+			if (on[0]) snprintf(v->author, sizeof(v->author), "%s", on);
 		}
 	}
 	/* ---- 分 P ----
@@ -880,6 +1134,7 @@ static void play_selected(void) {
 				         s_pages[cur].page, v->title);
 			player_set_pages(s_pg_labelp, s_pg_dur, s_npages, cur);
 			play_stream(v, s_pages[cur].cid, t);
+			if (s_space_mid) break;
 			/* 【只有在选集里挑了才继续】按 B 退出播放器是「我看完了」,
 			 * 不是「我要挑下一集」—— 以前播完无条件弹选集页,
 			 * 想走的人得按两次 B。 */
@@ -908,8 +1163,80 @@ static void play_selected(void) {
 	/* 【系统正在关我们时别再启动封面下载】否则刚被掐掉的两个 loader 线程
 	 * 立刻又被拉起来,接着 thumb_exit 还得把它们收一遍 —— 白白拖长
 	 * "Closing software"。 */
-	if (s_count > 0 && !net_is_shutting_down()) thumb_start(s_list, s_count);
+	if (from_list && s_count > 0 && !s_space_mid && !net_is_shutting_down())
+		thumb_start(s_list, s_count);
 	ui_trace_sync("exit-path: play_video done");
+}
+
+static void play_selected(void) {
+	if (s_sel >= s_count) return;
+	play_video_item(&s_list[s_sel], true);
+}
+
+/* 从播放页进入个人空间;在空间里选中视频后继续播放,
+ * 播放结束再回到同一个空间(缓存复用,不重新请求资料)。 */
+static void space_flow(int64_t mid) {
+	BiliVideo pick;
+	for (;;) {
+		if (net_is_shutting_down() || aptShouldClose()) break;
+		int r = space_open(mid, s_space_name_hint, &pick);
+		if (r != 1) break;
+		s_busy_space = true;
+		play_video_item(&pick, false);
+		s_busy_space = false;
+		if (s_space_mid > 0) {
+			mid = s_space_mid;
+			s_space_mid = 0;
+			continue;
+		}
+		if (net_is_shutting_down() || aptShouldClose()) break;
+	}
+	if (s_count > 0 && !net_is_shutting_down()) thumb_start(s_list, s_count);
+}
+
+static void play_cached_item(const CacheItem *ci) {
+	char path[256], dpath[256];
+	cache_video_path(ci->bvid, path, sizeof(path));
+	cache_danmaku_path(ci->bvid, dpath, sizeof(dpath));
+	dm_free();
+	sub_free();
+	player_set_pages(NULL, NULL, 0, 0);
+	g_danmaku = settings_get("danmaku", g_danmaku ? 1 : 0) != 0;
+	if (g_danmaku) dm_load_file(dpath);
+	player_set_meta(ci->aid, ci->cid, ci->bvid);
+	player_set_up(ci->up_mid, ci->up_name);
+	player_set_cache_meta(ci->pic, ci->duration);
+	player_set_prefs(g_danmaku, g_force_sw, ci->qn);
+	s_busy[0] = 0;
+	s_space_mid = 0;
+	player_play(path, ci->title);
+	{
+		int64_t sm = player_take_space_mid();
+		if (sm > 0) {
+			s_space_mid = sm;
+			snprintf(s_space_name_hint, sizeof(s_space_name_hint), "%s",
+			         ci->up_name);
+		}
+	}
+	s_busy[0] = 0;
+	dm_free();
+	sub_free();
+}
+
+static void cache_flow(void) {
+	for (;;) {
+		CacheItem pick;
+		int r = cache_page_open(&pick);
+		if (r != 1) break;
+		play_cached_item(&pick);
+		if (s_space_mid > 0) {
+			int64_t mid = s_space_mid;
+			s_space_mid = 0;
+			space_flow(mid);
+		}
+		if (net_is_shutting_down() || aptShouldClose()) break;
+	}
+	if (s_count > 0 && !net_is_shutting_down()) thumb_start(s_list, s_count);
 }
 
 /* APT 事件回调(HOME/睡眠/退出)。只做置标志这类轻活,别在回调里干重活 */
@@ -982,6 +1309,7 @@ int main(void) {
 	/* 存档覆盖默认值。顺序要在机型判断**之后**:清晰度的默认因机型而异,
 	 * settings_get 的 def 参数要拿到正确的机型默认 */
 	settings_init();
+	keymap_init();
 	g_danmaku = settings_get("danmaku", g_danmaku ? 1 : 0) != 0;
 	{	/* 存档里可能留着已经撤掉的 240P(qn=6),按无效处理回落默认 */
 		int v = settings_get("qn", g_qn);
@@ -997,6 +1325,7 @@ int main(void) {
 		bili_init();
 		printf("%s\n", bili_logged_in() ? "logged in" : "not logged in (press X)");
 	}
+	cache_init();
 
 	load_list();
 	ui_bottom_debug(false); /* 启动完成,切到操作提示面板 */
@@ -1010,13 +1339,51 @@ int main(void) {
 		bool touched = (kDown & KEY_TOUCH) != 0;
 		if (touched) hidTouchRead(&tp);
 
+		/* 按键录制:累积按下过的键,全部松开后确认组合;点下屏取消。
+		 * 录制帧屏蔽其它按键动作,避免刚按下的键同时触发页面操作。 */
+		bool recording = s_in_settings && s_in_keys && s_key_rec >= 0;
+		u32 rawHeld = hidKeysHeld();
+		if (recording) {
+			if (touched) {
+				s_key_rec = -1;
+				s_rec_mask = 0;
+				s_key_msg[0] = 0;
+			} else {
+				u32 allowed = keymap_allowed_mask();
+				u32 raw = kDown & ~KEY_TOUCH;
+				u32 down = raw & allowed;
+				u32 held = rawHeld & allowed;
+				if (raw & ~allowed)
+					snprintf(s_key_msg, sizeof(s_key_msg), "不支持该按键");
+				else if (down)
+					s_key_msg[0] = 0;
+				if (down) s_rec_mask |= down;
+				if (s_rec_mask && held == 0) {
+					keymap_set(s_key_rec, s_rec_mask);
+					s_key_rec = -1;
+					s_rec_mask = 0;
+					s_key_msg[0] = 0;
+				}
+			}
+		}
+		u32 kAct = recording ? 0 : kDown;
+		u32 kHeldNow = recording ? 0 : rawHeld;
+		bool settings_frame = s_in_settings;
+
 		/* 日志页只用触摸:拖动滚动、双击退出(都在 ui_draw_log 里)。
 		 * 方向键/摇杆一律不接管 —— 它们在列表页是选视频用的,
 		 * 让同一个键在两个场景做不同的事只会误触 */
 
-		if (kDown & KEY_B) {
+		if (keymap_pressed(KM_BACK, kAct, kHeldNow)) {
 			if (s_in_settings) {
-				s_in_settings = false;
+				if (s_in_keys) {
+					s_in_keys = false;
+					s_key_rec = -1;
+					s_rec_mask = 0;
+					s_key_msg[0] = 0;
+				} else {
+					s_in_settings = false;
+				}
 			} else if (s_mode != MODE_RECOMMEND) {
 				/* 从搜索/热门/历史/收藏(含失败)返回默认的推荐页 */
 				s_mode = MODE_RECOMMEND;
@@ -1025,9 +1392,13 @@ int main(void) {
 				load_list();
 			}
 		}
-		if ((kDown & KEY_START) &&
-		    !(hidKeysHeld() & KEY_SELECT)) /* START+SELECT 是强制软解组合键 */
-			break;
+		{
+			u32 k_exit = keymap_key(KM_EXIT);
+			bool combo = (k_exit == KEY_START) && (kAct & KEY_START) &&
+			             (rawHeld & KEY_SELECT);
+			if (keymap_pressed(KM_EXIT, kAct, kHeldNow) && !combo) break;
+		}
+		if (!settings_frame) {
 		if (!ui_console_active())
 		{	/* 选择与滚动。
 			 * 十字键:单击移一行(目标缓动滑入);按住超过 300ms 进入
@@ -1036,28 +1407,29 @@ int main(void) {
 			 * 调试台开着时整块跳过:那会儿方向键/摇杆不该动任何东西,
 			 * 日志页只用触摸(拖动滚动、双击退出) */
 			static u64 hold_t0 = 0;
-			if (kDown & KEY_DOWN && s_sel + 1 < s_count) {
+			if (keymap_pressed(KM_DOWN, kAct, kHeldNow) &&
+			    s_sel + 1 < s_count) {
 				s_sel++;
 				hold_t0 = osGetTime();
 				float bot = (s_sel + 1) * ROW_H;
 				if (bot > s_scroll_t + LIST_H) s_scroll_t = bot - LIST_H;
 			}
-			if (kDown & KEY_UP && s_sel > 0) {
+			if (keymap_pressed(KM_UP, kAct, kHeldNow) && s_sel > 0) {
 				s_sel--;
 				hold_t0 = osGetTime();
 				float top = s_sel * ROW_H;
 				if (top < s_scroll_t) s_scroll_t = top;
 			}
-			u32 held = hidKeysHeld();
-			bool long_hold = (held & (KEY_UP | KEY_DOWN)) &&
+			bool long_hold = (keymap_held(KM_UP, kHeldNow) ||
+			                  keymap_held(KM_DOWN, kHeldNow)) &&
 			                 osGetTime() - hold_t0 > 300;
-			if (long_hold && (held & KEY_DOWN)) {
+			if (long_hold && keymap_held(KM_DOWN, kHeldNow)) {
 				s_scroll_t += 4.5f;               /* 匀速下滚 */
 				int last = (int)((s_scroll_t + LIST_H) / ROW_H) - 1;
 				if (last >= s_count) last = s_count - 1;
 				if (last > s_sel) s_sel = last;   /* 选中项贴下边缘跟随 */
 			}
-			if (long_hold && (held & KEY_UP)) {
+			if (long_hold && keymap_held(KM_UP, kHeldNow)) {
 				s_scroll_t -= 4.5f;               /* 匀速上滚 */
 				int firstv = (int)((s_scroll_t + ROW_H - 1) / ROW_H);
 				if (firstv < 0) firstv = 0;
@@ -1077,7 +1449,7 @@ int main(void) {
 			if (s_scroll - s_scroll_t < 0.5f && s_scroll_t - s_scroll < 0.5f)
 				s_scroll = s_scroll_t;
 		}
-		if (kDown & KEY_R) {
+		if (keymap_pressed(KM_NEXT, kAct, kHeldNow)) {
 			if (s_page_end && s_page >= s_page_end) {
 				/* 已经知道到底了:不再发那次注定为空的请求。
 				 * 提示照给 —— 按了没反应比按了说"到底了"更让人困惑。 */
@@ -1087,25 +1459,41 @@ int main(void) {
 				load_list();
 			}
 		}
-		if (kDown & KEY_L && s_page > 1) { s_page--; load_list(); }
-		if ((kDown & (KEY_ZL | KEY_ZR)) ||
-		    ((kDown & KEY_SELECT) && !(hidKeysHeld() & KEY_START))) {
-			/* 频道循环只含 热门↔推荐;历史/收藏走下屏独立按钮。
-			 * SELECT 与 ZL/ZR 同功能,照顾没有 ZL/ZR 的老机型 */
-			s_mode = (s_mode == MODE_POPULAR) ? MODE_RECOMMEND : MODE_POPULAR;
-			s_hl_mode = -1;
-			s_page = 1;
-			load_list();
+		if (keymap_pressed(KM_PREV, kAct, kHeldNow) && s_page > 1) {
+			s_page--; load_list();
 		}
-		if (kDown & KEY_Y) do_search();
-		if (kDown & KEY_X) do_login();
-		if (kDown & KEY_A) {
-			if (s_count == 0) {   /* 列表为空(如启动时没网):A = 重试 */
+		{
+			bool ch_prev = keymap_pressed(KM_CH_PREV, kAct, kHeldNow);
+			bool ch_next = keymap_pressed(KM_CH_NEXT, kAct, kHeldNow);
+			/* 与 START+SELECT 强制软解组合键区分(仅当频道键仍是 SELECT) */
+			bool combo = (kAct & KEY_SELECT) && keymap_held(KM_EXIT, kHeldNow);
+			if ((ch_prev || ch_next) && !combo) {
+				/* 频道循环只含 热门↔推荐;历史/收藏走下屏独立按钮。 */
+				if (s_mode == MODE_POPULAR)
+					s_mode = MODE_RECOMMEND;
+				else if (s_mode == MODE_RECOMMEND)
+					s_mode = MODE_POPULAR;
+				else
+					s_mode = ch_prev ? MODE_RECOMMEND : MODE_POPULAR;
+				s_hl_mode = -1;
+				s_page = 1;
+				load_list();
+			}
+		}
+		if (keymap_pressed(KM_SEARCH, kAct, kHeldNow)) do_search();
+		if (keymap_pressed(KM_LOGIN, kAct, kHeldNow)) do_login();
+		if (keymap_pressed(KM_PLAY, kAct, kHeldNow)) {
+			if (s_count == 0) {   /* 列表为空(如启动时没网):播放键 = 重试 */
 				printf("retrying...\n");
 				bili_init();
 				load_list();
 			} else {
 				play_selected();
+				if (s_space_mid) {
+					int64_t smid = s_space_mid;
+					s_space_mid = 0;
+					space_flow(smid);
+				}
 				/* 【播放中 HOME→X 卡死的最后一块】播放器是从主循环这一格
 				 * 里调进去的。被系统关闭时,播放器自己退得很干净(实测
 				 * 全链路 150ms),但返回后**本轮循环还剩大半格没走完** ——
@@ -1123,6 +1511,7 @@ int main(void) {
 				}
 			}
 		}
+		} /* !settings_frame */
 
 		/* 同样的兜底给搜索/登录:它们内部也各有一个 aptMainLoop 子循环,
 		 * 被关闭时从里面返回后,剩下的这半格循环同样不能再画帧。 */
@@ -1136,11 +1525,11 @@ int main(void) {
 			ui_begin();
 			/* 松手帧 hidTouchRead 拿不到坐标,而点选正是在松手时判定的 ——
 			 * 这里把「按住」的坐标一路带进去,由列表自己记住最后一次 */
-			bool held_t = (hidKeysHeld() & KEY_TOUCH) != 0;
-			bool up_t = (hidKeysUp() & KEY_TOUCH) != 0;
+			bool held_t = !recording && (rawHeld & KEY_TOUCH) != 0;
+			bool up_t = !recording && (hidKeysUp() & KEY_TOUCH) != 0;
 			touchPosition tps = { 0, 0 };
 			if (held_t) hidTouchRead(&tps);
-			draw_settings(touched, held_t, up_t, tps.px, tps.py);
+			draw_settings(touched && !recording, held_t, up_t, tps.px, tps.py);
 			if (ui_console_active()) {
 				if (ui_draw_log(touched, held_t, tps.px, tps.py)) {
 					s_debug_ui = false;
@@ -1150,7 +1539,6 @@ int main(void) {
 			ui_end();
 			if (s_debug_ui && !ui_console_active())
 				ui_bottom_debug(true);
-			if (kDown & KEY_B) s_in_settings = false;
 			continue;
 		}
 
@@ -1165,10 +1553,23 @@ int main(void) {
 				ui_bottom_debug(false);
 			}
 		} else {
-			draw_bottom_list(touched, tp.px, tp.py, &act);
+			bool m_held = (hidKeysHeld() & KEY_TOUCH) != 0;
+			bool m_up = (hidKeysUp() & KEY_TOUCH) != 0;
+			touchPosition mtp = tp;
+			if (m_held) hidTouchRead(&mtp);
+			draw_bottom_list(touched, m_held, m_up, mtp.px, mtp.py, &act);
 		}
 		ui_end();
 
+		if (act.search) do_search();
+		if (act.cache) {
+			cache_flow();
+			if (net_is_shutting_down() || aptShouldClose()) {
+				net_shutdown_begin();
+				ui_trace_sync("exit: bail after cache");
+				break;
+			}
+		}
 		if (act.login) {
 			do_login();
 			if (s_pending_mode >= 0) {
@@ -1178,7 +1579,14 @@ int main(void) {
 				load_list();
 			}
 		}
-		if (act.settings) { s_in_settings = true; ui_list_reset(); }
+		if (act.settings) {
+			s_in_settings = true;
+			s_in_keys = false;
+			s_key_rec = -1;
+			s_rec_mask = 0;
+			s_key_msg[0] = 0;
+			ui_list_reset();
+		}
 		if (act.popular) {
 			s_hl_mode = -1;
 			if (s_mode != MODE_POPULAR) { s_mode = MODE_POPULAR; s_page = 1; load_list(); }
@@ -1207,6 +1615,8 @@ int main(void) {
 
 	/* 逐步落盘:万一还是卡在 "Closing software",trace.log 的最后一行
 	 * 就指出卡在哪一步。异步日志在进程被杀时来不及写,所以用同步版。 */
+	ui_trace_sync("exit: cache_exit");
+	cache_exit();
 	ui_trace_sync("exit: thumb_exit");
 	thumb_exit();
 	ui_trace_sync("exit: net_exit");

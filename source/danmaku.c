@@ -268,6 +268,58 @@ int dm_load(int64_t cid) {
 	return n;
 }
 
+int dm_save_xml(int64_t cid, const char *path) {
+	char url[128], cidstr[24];
+	char tmp[24]; int i = 0, o = 0;
+	uint64_t u = (uint64_t)cid;
+	do { tmp[i++] = (char)('0' + u % 10); u /= 10; } while (u);
+	while (i) cidstr[o++] = tmp[--i];
+	cidstr[o] = 0;
+	snprintf(url, sizeof(url),
+	         "https://api.bilibili.com/x/v1/dm/list.so?oid=%s", cidstr);
+	HttpResponse res;
+	if (net_get(url, &res) != 0) return -1;
+	if (res.status != 200 || !res.data || res.len == 0) {
+		net_response_free(&res);
+		return -1;
+	}
+	const char *xml = res.data;
+	size_t xlen = res.len;
+	uint8_t *inflated = NULL;
+	if (res.data[0] != '<') {
+		inflated = dm_inflate((const uint8_t *)res.data, res.len, &xlen);
+		if (!inflated) { net_response_free(&res); return -1; }
+		xml = (const char *)inflated;
+	}
+	FILE *f = fopen(path, "wb");
+	int rc = -1;
+	if (f) {
+		if (fwrite(xml, 1, xlen, f) == xlen) rc = 0;
+		fclose(f);
+	}
+	if (inflated) free(inflated);
+	net_response_free(&res);
+	return rc;
+}
+
+int dm_load_file(const char *path) {
+	dm_clear_items();
+	FILE *f = fopen(path, "rb");
+	if (!f) return -1;
+	fseek(f, 0, SEEK_END);
+	long sz = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	if (sz <= 0 || sz > 4 * 1024 * 1024) { fclose(f); return -1; }
+	char *buf = (char *)malloc((size_t)sz + 1);
+	if (!buf) { fclose(f); return -1; }
+	size_t got = fread(buf, 1, (size_t)sz, f);
+	fclose(f);
+	buf[got] = 0;
+	int n = dm_parse(buf);
+	free(buf);
+	return n;
+}
+
 void dm_free(void) {
 	/* 【退出路径上的 join 超时要分场景】
 	 * 这三个后台线程(弹幕/字幕/评论)只在播放时存在 —— 这正是

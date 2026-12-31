@@ -50,7 +50,12 @@ echo "==> configure..."
 echo "==> make(几分钟)..."
 make -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
 
-echo "==> 安装到 $DEVKITPRO/portlibs/3ds(需要 sudo)..."
-sudo make install
+echo "==> 安装到 $DEVKITPRO/portlibs/3ds..."
+if [ "$(id -u)" = "0" ]; then
+	make install
+else
+	# sudo 会重置 PATH,导致 install 阶段找不到 arm-none-eabi-ranlib
+	sudo env PATH="$PATH" make install
+fi
 
 echo "==> 完成。回到工程目录 make 即可。"

@@ -7,6 +7,10 @@
 
 /* 同步加载(阻塞):按 cid 拉取弹幕。返回条数,<0 失败 */
 int  dm_load(int64_t cid);
+/* 下载并解压弹幕 XML 存到文件(缓存系统用);返回 0 成功 */
+int  dm_save_xml(int64_t cid, const char *path);
+/* 从本地 XML 文件加载弹幕(离线播放缓存用);返回条数,<0 失败 */
+int  dm_load_file(const char *path);
 
 /* 异步加载:在空闲核心的后台线程里下载+解压+解析,立即返回。
  * 加载期间 dm_count() 为 0、dm_draw() 不画,完成后自动生效。 */

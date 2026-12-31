@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "ime.h"
+#include "keymap.h"
 #include "ui.h"
 
 #define PY_MAX     24     /* 拼音缓冲上限 */
@@ -289,13 +290,15 @@ bool ime_input(const char *hint, const char *initial, char *out, size_t outlen) 
 		float tx = tp.px, ty = tp.py;
 
 		/* ---- 实体键 ---- */
-		if (kDown & KEY_B) {
+		if (keymap_pressed(KM_BACK, kDown, kHeld)) {
 			if (pylen > 0) { pylen = 0; py[0] = 0; ncand = 0; cbase = cdepth = cshown = 0; }
-			else { done = true; }                    /* 无拼音时 B = 取消 */
+			else { done = true; }                    /* 无拼音时返回键 = 取消 */
 		}
-		if (kDown & KEY_START) { confirmed = true; done = true; }
-		if ((kDown & KEY_L) && cdepth > 0) cbase = cstack[--cdepth];
-		if ((kDown & KEY_R) && cshown > 0 && cbase + cshown < ncand) {
+		if (keymap_pressed(KM_CONFIRM, kDown, kHeld)) { confirmed = true; done = true; }
+		if (keymap_pressed(KM_PREV, kDown, kHeld) && cdepth > 0)
+			cbase = cstack[--cdepth];
+		if (keymap_pressed(KM_NEXT, kDown, kHeld) &&
+		    cshown > 0 && cbase + cshown < ncand) {
 			if (cdepth < (int)(sizeof(cstack) / sizeof(cstack[0])))
 				cstack[cdepth++] = cbase;
 			cbase += cshown;
@@ -315,10 +318,24 @@ bool ime_input(const char *hint, const char *initial, char *out, size_t outlen) 
 		ui_text(10, 38, UI_SHARP, UI_COL_TEXT, text[0] ? text : "…");
 		if (pylen)
 			ui_text(10, 84, UI_SHARP, UI_COL_ACCENT, py);
-		ui_text(10, 202, UI_SHARP, UI_COL_DIM,
-		        IS_CN ? "空格=选第一候选   B 清拼音   L/R 翻候选页"
-		              : (sym ? "符号:点按直接上屏" : "英文:字母直接上屏"));
-		ui_text(10, 222, UI_SHARP, UI_COL_DIM, "START 或 下屏[完成] 确认输入");
+		{
+			char hbuf[128];
+			if (IS_CN)
+				snprintf(hbuf, sizeof(hbuf),
+				         "空格=选第一候选   %s 清拼音   %s/%s 翻候选页",
+				         keymap_label(KM_BACK), keymap_label(KM_PREV),
+				         keymap_label(KM_NEXT));
+			else
+				snprintf(hbuf, sizeof(hbuf), "%s",
+				         sym ? "符号:点按直接上屏" : "英文:字母直接上屏");
+			ui_text_clipped(10, 202, UI_SHARP, UI_COL_DIM, hbuf, 384);
+		}
+		{
+			char hbuf[96];
+			snprintf(hbuf, sizeof(hbuf), "%s 或 下屏[完成] 确认输入",
+			         keymap_label(KM_CONFIRM));
+			ui_text_clipped(10, 222, UI_SHARP, UI_COL_DIM, hbuf, 384);
+		}
 
 		ui_begin_bottom();
 		/* 文本行 */

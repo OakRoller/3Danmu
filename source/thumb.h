@@ -23,6 +23,11 @@ void thumb_stop(void);                                /* 停止并等线程收�
 void thumb_notify_suspend(int on);
 const C2D_Image *thumb_get(int idx);                  /* NULL = 未就绪/无图 */
 void thumb_new_frame(int budget); /* 每帧调一次:本帧允许的 GPU 上传张数 */
+/* UP 主头像:prepare 可在后台线程调用(下载+解码到 staging),
+ * get 只能在主线程调用(上传 GPU 纹理)。 */
+void thumb_avatar_prepare(const char *url);
+const C2D_Image *thumb_avatar_get(void);
+void thumb_avatar_reset(void);
 /* 封面缓存(SD 卡):原始 JPEG 存盘,下次同一封面直接读盘。
  * 超过 100MB 自动清空;也可由设置页手动清 */
 void thumb_cache_clear(void);        /* 同步版:只在后台线程里调 */

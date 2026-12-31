@@ -3,6 +3,7 @@
 #include <string.h>
 #include <math.h>
 #include "ui.h"
+#include "keymap.h"
 #include "thread_util.h"
 #undef printf      /* ui.c 内部要用真 printf 写控制台,不能再绕回 ui_printf
                     * (否则重放历史会把历史再写一遍进环形缓冲) */
@@ -834,7 +835,12 @@ int ui_list_draw(const char *title, const UiRow *rows, int n,
 		ui_rect(BAR_X, LY + (LH - bh) * pos, BAR_W, bh,
 		        s_ls_bar ? UI_COL_WHITE : UI_COL_ACCENT);
 	}
-	ui_text(8, hint_y, UI_SHARP, UI_COL_DIM, "滑动翻找   点按修改   B 返回");
+	{
+		char hint[64];
+		snprintf(hint, sizeof(hint), "滑动翻找   点按修改   %s 返回",
+		         keymap_label(KM_BACK));
+		ui_text_clipped(8, hint_y, UI_SHARP, UI_COL_DIM, hint, 306);
+	}
 	return picked;
 }
 

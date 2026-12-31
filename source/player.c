@@ -21,9 +21,11 @@
 #include <libavutil/opt.h>
 
 #include "player.h"
+#include "cache.h"
 #include "thread_util.h"
 #include "net.h"
 #include "settings.h"
+#include "keymap.h"
 #include "ui.h"
 #include "danmaku.h"
 #include "ime.h"
@@ -97,6 +99,7 @@ typedef struct {
 typedef struct {
 	/* 网络 & 解封装 */
 	NetStream ns;
+	FILE *local_fp;              /* 非 NULL = 播放本地缓存文件 */
 	NetRing ring;
 	AVIOContext *avio;
 	AVFormatContext *fmt;
@@ -256,12 +259,18 @@ static bool s_pref_force_sw = false;
  * 挂起时把播放暂停,下载环满了自然停,回来由用户自己按继续。 */
 static volatile int s_suspend_req = 0;
 void player_notify_suspend(void) { s_suspend_req = 1; }
-static int s_pref_3d = 0;           /* 裸眼 3D:0=关 1=开 */
+/* 裸眼 3D:0=关 1=平行眼(左眼画面在左) 2=交叉眼(左眼画面在右) */
+static int s_pref_3d = 0;
 static char s_cur_title[160];
 
 static int s_cur_qn = 16;
 static int64_t s_meta_aid = 0, s_meta_cid = 0;
 static char s_meta_bvid[16] = "";
+static char s_meta_pic[192] = "";
+static int s_meta_dur = 0;
+static int64_t s_up_mid = 0;
+static char s_up_name[64] = "";
+static int64_t s_space_req = 0;
 static u32 s_player_clock_ms = 0;   /* 供退出时补报进度 */
 static char s_toast[128] = "";      /* 上屏浮层提示(发弹幕结果等) */
 static u64  s_toast_until = 0;
@@ -321,7 +330,7 @@ static int  s_dm_area = 0;         /* 弹幕覆盖范围 0全屏 1半屏 2四分
  * 而 3D 模式下那两个值已经被左右分屏占用了,两套逻辑叠在一起很容易
  * 画出半张脸。拉伸只改绘制时的缩放系数,和 3D、和硬解/软解都正交,
  * 中途切换也不用重开纹理 —— 这是唯一一个「随时能改、改完立刻生效」
- * 的实现方式。想要原始比例就选「自动」。 */
+ * 的实现方式。 */
 static const struct { const char *name; int w, h; } ASPECTS[] = {
 	{ "自动", 0,  0  },   /* 片源原始比例(默认) */
 	{ "16:9", 16, 9  },
@@ -338,13 +347,19 @@ static int s_pref_aspect = 0;
  * 【必须能重复调用】设置页里改一档就现调一次,靠的就是它无副作用。 */
 static void calc_output_size(Player *p) {
 	int aw, ah;
-	if (s_pref_aspect > 0 && s_pref_aspect < ASPECT_N) {
+	bool auto_aspect = !(s_pref_aspect > 0 && s_pref_aspect < ASPECT_N);
+	if (!auto_aspect) {
 		aw = ASPECTS[s_pref_aspect].w;
 		ah = ASPECTS[s_pref_aspect].h;
 	} else {                       /* 自动:片源原始比例 */
 		aw = p->vw > 0 ? p->vw : 16;
 		ah = p->vh > 0 ? p->vh : 9;
 	}
+	/* 自动档位下,3D 左右分屏时每只眼只取源画面的一半宽度。若仍按
+	 * 完整画面的比例铺满输出框,半宽画面会被横向拉长一倍;所以把
+	 * 宽高比减半(16:9 → 8:9),再按屏幕等比贴合。强制比例档位是
+	 * 用户明确指定要拉伸到该比例,不参与这项修正。 */
+	if (auto_aspect && s_pref_3d != 0) ah *= 2;
 	int ow = SCREEN_W;
 	int oh = (int)((long)ah * SCREEN_W / aw);
 	if (oh > SCREEN_H) {           /* 贴宽放不下 → 改成贴高 */
@@ -363,6 +378,19 @@ void player_set_meta(int64_t aid, int64_t cid, const char *bvid) {
 	s_meta_aid = aid;
 	s_meta_cid = cid;
 	snprintf(s_meta_bvid, sizeof(s_meta_bvid), "%s", bvid ? bvid : "");
+}
+void player_set_up(int64_t mid, const char *name) {
+	s_up_mid = mid;
+	snprintf(s_up_name, sizeof(s_up_name), "%s", name ? name : "");
+}
+void player_set_cache_meta(const char *pic, int duration) {
+	snprintf(s_meta_pic, sizeof(s_meta_pic), "%s", pic ? pic : "");
+	s_meta_dur = duration;
+}
+int64_t player_take_space_mid(void) {
+	int64_t m = s_space_req;
+	s_space_req = 0;
+	return m;
 }
 void player_set_login_cb(bool (*cb)(void)) { s_login_cb = cb; }
 /* 开机时从存档恢复本模块的偏好。3D 故意不存:它按视频逐个手动开
@@ -395,16 +423,48 @@ void player_set_prefs(bool danmaku_on, bool force_sw, int qn) {
 static void downloader_main(void *arg) {
 	Player *p = (Player *)arg;
 	NetRing *r = &p->ring;
-	/* httpc 上下文有线程亲和性:在本线程重建连接 */
-	if (ns_rebind(&p->ns) != 0) {
-		r->err = 1;
-		return;
+	if (!p->local_fp) {
+		/* httpc 上下文有线程亲和性:在本线程重建连接 */
+		if (ns_rebind(&p->ns) != 0) {
+			r->err = 1;
+			return;
+		}
+		if (p->ns.size) r->total = p->ns.size;
 	}
-	if (p->ns.size) r->total = p->ns.size;
 
 	u64 last_read_ms = osGetTime();   /* 上次真正从 socket 读到东西的时刻 */
 	int stall_count = 0;              /* 本次播放累计断线次数 */
 	while (!r->quit) {
+		if (p->local_fp) {
+			if (r->seek_req) {
+				if (fseek(p->local_fp, (long)r->seek_target, SEEK_SET) == 0) {
+					r->rd = r->wr = 0;
+					r->base = r->seek_target;
+					r->eof = 0;
+				}
+				__dmb();
+				r->seek_req = 0;
+				continue;
+			}
+			u32 used = r->wr - r->rd;
+			u32 space = RING_CAP - used;
+			if (space < 4096 || r->eof || r->err) {
+				svcSleepThread(2 * 1000 * 1000LL);
+				continue;
+			}
+			u32 widx = r->wr % RING_CAP;
+			u32 chunk = RING_CAP - widx;
+			if (chunk > space) chunk = space;
+			if (chunk > 65536) chunk = 65536;
+			size_t n = fread(r->buf + widx, 1, chunk, p->local_fp);
+			if (n > 0) {
+				__dmb();
+				r->wr += (u32)n;
+			} else {
+				r->eof = 1;
+			}
+			continue;
+		}
 		if (r->seek_req) {
 			/* 【seek 失败也要重连,不能一次就判死】
 			 * 拖进度条 = 断开 + 按新 Range 重连 + 一次 HTTPS 握手,
@@ -799,20 +859,22 @@ static void video_upload(Player *p, int bufidx) {
 	                        VID_TRANSFER_FLAGS);
 }
 
-/* sbs:左右分屏 3D 模式。eye 0=左眼 1=右眼。
- * SBS 视频每帧 = 左半给左眼 + 右半给右眼,这里只需把纹理坐标切半;
- * 半宽画面拉伸回全宽正好复原比例(B 站 3D 片源多为半宽 SBS) */
+/* mode:0=关 1=平行眼(左眼取左半、右眼取右半)
+ *       2=交叉眼(左眼取右半、右眼取左半)。eye 0=左眼 1=右眼。
+ * SBS 视频每帧左右各一幅,这里按观察方式切分纹理坐标。 */
 /* xshift:会聚平移(像素)。左眼负、右眼正 = 非交叉视差,
  * 整个画面往屏幕"里"推;幅度随 3D 滑块,实现深度可调。
  * 弹幕是反方向(交叉视差),所以始终浮在视频前方 */
-static void video_draw_top(Player *p, bool sbs, int eye, float xshift) {
+static void video_draw_top(Player *p, int mode, int eye, float xshift) {
 	if (!p->tex_ok) return;
 	float u0 = 0.0f, u1 = (float)p->vw / (float)p->tex_w;
 	int srcw = p->vw;
-	if (sbs) {
+	if (mode != 0) {
 		float half = u1 * 0.5f;
-		if (eye == 0) u1 = half;
-		else          u0 = half;
+		int src_eye = eye;
+		if (mode == 2) src_eye ^= 1;   /* 交叉眼:左右眼交换 */
+		if (src_eye == 0) u1 = half;
+		else              u0 = half;
 		srcw = p->vw / 2;
 		if (srcw < 1) srcw = 1;
 	}
@@ -2510,7 +2572,8 @@ static int run_open(Player *p, int (*fn)(Player *), const char *msg,
 	bool cancelling = false;
 	while (!job.done && aptMainLoop()) {
 		hidScanInput();
-		if (!cancelling && (hidKeysDown() & KEY_B)) {
+		if (!cancelling &&
+		    keymap_pressed(KM_BACK, hidKeysDown(), hidKeysHeld())) {
 			cancelling = true;
 			p->quit = 1;              /* 读回调看到它就返回错误 */
 			p->ring.quit = 1;
@@ -2518,9 +2581,11 @@ static int run_open(Player *p, int (*fn)(Player *), const char *msg,
 		}
 		/* 不换成「正在取消」:掐掉连接后阻塞调用很快就带错误返回了,
 		 * 为这一瞬间换一句话,看着反倒像又开始干别的活。只收起 B 的提示 */
-		char m[96];
+		char m[112];
+		char cmsg[32];
+		snprintf(cmsg, sizeof(cmsg), "   (%s 取消)", keymap_label(KM_BACK));
 		snprintf(m, sizeof(m), "%s%s%s", msg, dots[(osGetTime() / 300) % 4],
-		         cancelling ? "" : "   (B 取消)");
+		         cancelling ? "" : cmsg);
 		if (s_busy_cb) {
 			/* 沿用调用方原来那一屏(列表页),只把状态写进状态条 ——
 			 * 这一步还没有画面可显示,专门开一屏只是让人以为已经切走了 */
@@ -2551,6 +2616,9 @@ static int player_play_inner(const char *url, const char *title) {
 	Player *p = &s_player;
 	memset(p, 0, sizeof(*p));
 	p->vstream = p->astream = -1;
+	s_pref_3d = 0;          /* 每个视频默认 2D,要 3D 手动开 */
+	ui_set_3d(false);
+	s_space_req = 0;
 	p->ret = -1;
 	int ret = -1;
 	Thread dl_th = NULL;
@@ -2569,12 +2637,28 @@ static int player_play_inner(const char *url, const char *title) {
 	 * 是「按 HOME 半天没反应」——那比掉几帧难受得多。 */
 	APT_SetAppCpuTimeLimit(30);
 
-	/* 开流也是一次同步 HTTPS,实测几秒起步 —— 同样别把界面冻住 */
-	s_open_url = url;
-	/* ns_open 只做 HTTP:重定向每层约 2KB 栈,32KB 够用 */
-	if (run_open(p, ns_open_job, "连接中", 32 * 1024) != 0) {
-		printf("stream open failed (or cancelled)\n");
-		return -1;
+	/* 本地缓存文件直接 fopen,不走 HTTP */
+	bool is_local = (!strncmp(url, "sdmc:/", 6) || !strncmp(url, "file://", 7));
+	if (is_local) {
+		const char *path = (!strncmp(url, "file://", 7)) ? url + 7 : url;
+		p->local_fp = fopen(path, "rb");
+		if (!p->local_fp) {
+			printf("local open failed: %.80s\n", path);
+			return -1;
+		}
+		fseek(p->local_fp, 0, SEEK_END);
+		long sz = ftell(p->local_fp);
+		fseek(p->local_fp, 0, SEEK_SET);
+		p->ns.size = sz > 0 ? (u64)sz : 0;
+		printf("local file %ld bytes\n", sz);
+	} else {
+		/* 开流也是一次同步 HTTPS,实测几秒起步 —— 同样别把界面冻住 */
+		s_open_url = url;
+		/* ns_open 只做 HTTP:重定向每层约 2KB 栈,32KB 够用 */
+		if (run_open(p, ns_open_job, "连接中", 32 * 1024) != 0) {
+			printf("stream open failed (or cancelled)\n");
+			return -1;
+		}
 	}
 
 	/* 启动下载线程(独占网络连接,持续填充环形缓冲) */
@@ -2664,8 +2748,8 @@ static int player_play_inner(const char *url, const char *title) {
 	p->vh = vpar->height;
 	calc_output_size(p);
 	/* 调试台只吃 ASCII(中文会被滤成 ?),所以打档位号不打 name */
-	printf("video %dx%d -> %dx%d (aspect pref=%d)\n",
-	       p->vw, p->vh, p->ow, p->oh, s_pref_aspect);
+	printf("video %dx%d -> %dx%d (aspect pref=%d, 3d=%d)\n",
+	       p->vw, p->vh, p->ow, p->oh, s_pref_aspect, s_pref_3d);
 	if (p->fmt->duration > 0)
 		p->duration = (double)p->fmt->duration / AV_TIME_BASE;
 	p->fps = av_q2d(p->fmt->streams[p->vstream]->avg_frame_rate);
@@ -2787,8 +2871,6 @@ static int player_play_inner(const char *url, const char *title) {
 	dm_set_size(s_dm_size);     /* 让模块与设置页显示一致 */
 	dm_set_area(s_dm_area);
 	sub_set_size(s_sub_size);
-	s_pref_3d = 0;          /* 每个视频默认 2D,要 3D 手动开 */
-	ui_set_3d(false);
 	p->start_ms = osGetTime();
 
 	/* 启动 worker:优先 New3DS 附加核心 */
@@ -2938,19 +3020,20 @@ static int player_play_inner(const char *url, const char *title) {
 			bool holding = (kHeld & KEY_TOUCH) != 0;      /* 持续按住 */
 			if (holding) hidTouchRead(&tp);
 
-			if (kDown & KEY_B) {
+			if (keymap_pressed(KM_BACK, kDown, kHeld)) {
 				if (in_pages) { in_pages = false; }
 				else if (in_comments) { in_comments = false; }
 				else if (in_psettings) { in_psettings = false; }
 				else { p->quit = 1; ret = 0; break; }
 			}
-			bool do_pause = (kDown & KEY_A) != 0;
+			bool do_pause = keymap_pressed(KM_PLAY, kDown, kHeld);
 			if (s_suspend_req) {          /* HOME 挂起:只暂停,不切换 */
 				s_suspend_req = 0;
 				if (!p->pause) do_pause = true;
 			}
 			bool want_dm_input = false;
-			if (kDown & KEY_X) p->sync_mode = !p->sync_mode;
+			if (keymap_pressed(KM_SYNC, kDown, kHeld))
+				p->sync_mode = !p->sync_mode;
 
 			/* 帧到点:上传纹理 */
 			if (p->mb_full && p->mb_gen != p->seek_gen) {
@@ -3098,7 +3181,8 @@ static int player_play_inner(const char *url, const char *title) {
 			ui_begin();
 			/* 3D 开启时上屏画两遍:左眼 + 右眼。弹幕加视差偏移
 			 *(左 + 右 -,交叉视差 = 浮在画面前方),深度跟随 3D 滑块 */
-			float slider = s_pref_3d ? ui_slider_3d() : 0.0f;
+			bool stereo = s_pref_3d != 0;
+			float slider = stereo ? ui_slider_3d() : 0.0f;
 			/* 滑块 = 连续的会聚旋钮(模拟 3DS 游戏手感):
 			 * 低位 ≈ 零平移(深度全由片源决定),推满 = 每眼 5px 往里推。
 			 * 立体强弱本身来自片源视差,平移只是把深度范围整体进出;
@@ -3106,9 +3190,9 @@ static int player_play_inner(const char *url, const char *title) {
 			 * 和官方游戏推满一样,回拉即缓解 */
 			float vid_px = slider * 5.0f;
 			float dm_px = slider * 3.0f;
-			for (int eye = 0; eye < (s_pref_3d ? 2 : 1); eye++) {
+			for (int eye = 0; eye < (stereo ? 2 : 1); eye++) {
 				if (eye == 1) ui_begin_top_right();
-				if (have_pic) video_draw_top(p, s_pref_3d != 0, eye,
+				if (have_pic) video_draw_top(p, s_pref_3d, eye,
 				                             eye == 0 ? -vid_px : vid_px);
 				if (s_pref_danmaku)
 					dm_draw(dm_clock, eye == 0 ? dm_px : -dm_px);
@@ -3305,8 +3389,14 @@ static int player_play_inner(const char *url, const char *title) {
 				 * 位置全部由实测行高推,别写死 y ——
 				 * 写死过一次,说明行的下沿正好压在状态条的底色上。 */
 				{
-					ui_text(8, hint_y, UI_SHARP, UI_COL_DIM,
-					        "滑动翻找   点按播放   B 返回");
+					{
+						char hint[64];
+						snprintf(hint, sizeof(hint),
+						         "滑动翻找   点按播放   %s 返回",
+						         keymap_label(KM_BACK));
+						ui_text_clipped(8, hint_y, UI_SHARP, UI_COL_DIM,
+						                hint, 306);
+					}
 					ui_rect(6, bar_y, 308, bar_h,
 					        C2D_Color32(0x26, 0x26, 0x30, 0xFF));
 					char sb[96];
@@ -3337,9 +3427,16 @@ static int player_play_inner(const char *url, const char *title) {
 				else if (!bili_logged_in())     snprintf(sub_state, sizeof sub_state, "开 · 需登录");
 				else                            snprintf(sub_state, sizeof sub_state, "开 · 本片无轨");
 				UiRow rows[PS_N];
-				rows[PS_3D]     = (UiRow){ "裸眼 3D", s_pref_3d ? "开" : "关",
+				char backhelp[64];
+				snprintf(backhelp, sizeof(backhelp),
+				         "回到播放控制。\n%s 键同样可以。",
+				         keymap_label(KM_BACK));
+				rows[PS_3D]     = (UiRow){ "裸眼 3D",
+					s_pref_3d == 1 ? "平行眼" : s_pref_3d == 2 ? "交叉眼" : "关",
 					"把左右分屏(SBS)片源变成\n立体画面,弹幕浮在前方,\n"
-					"深度随机身 3D 滑块。\n\n普通 2D 片开了只会花屏 ——\n它需要专门的片源。" };
+					"深度随机身 3D 滑块。\n\n"
+					"平行眼:左眼画面在左。\n交叉眼:左眼画面在右。\n"
+					"普通 2D 片开了只会花屏 ——\n它需要专门的片源。" };
 				rows[PS_SUB]    = (UiRow){ "CC 字幕", sub_state,
 					"中文字幕轨,人工优先、\nAI 兜底。需要登录。\n"
 					"很多视频根本没有字幕轨,\n那时显示「本片无轨」。" };
@@ -3348,8 +3445,10 @@ static int player_play_inner(const char *url, const char *title) {
 					"字体的点对点尺寸;\n小和大是拿清晰度换大小。" };
 				rows[PS_SUBSZ]  = (UiRow){ "字幕字号", sz3[s_sub_size], NULL };
 				rows[PS_ASPECT] = (UiRow){ "画面比例", ASPECTS[s_pref_aspect].name,
-					"自动 = 按片源原始比例。\n其余档位是**拉伸**到该比例,\n"
-					"不是裁切 —— 用来去掉上下\n黑边,或把竖屏片撑大。\n改完当场生效,并且记住。" };
+					"自动 = 按片源原始比例,\n不拉伸、不压缩。\n"
+					"其余档位是**拉伸**到该比例,\n"
+					"不是裁切 —— 用来去掉上下\n黑边,或把竖屏片撑大。\n"
+					"自动档位开 3D 后宽度减半,\n16:9 会变成 8:9 播放。\n改完当场生效,并且记住。" };
 				rows[PS_AREA]   = (UiRow){ "弹幕范围", area4[s_dm_area],
 					"弹幕从上屏顶部往下占多少。\n不想挡脸就往小调。\n"
 					"实际剩几行由「范围 x 字号」\n共同决定。" };
@@ -3359,7 +3458,7 @@ static int player_play_inner(const char *url, const char *title) {
 					"嘴型更准但跳得频繁。\n\n硬件解码时两者无差别。" };
 				rows[PS_DEBUG]  = (UiRow){ "调试台", NULL,
 					"全屏日志页。出问题时\n拍下来最有用。\n拖动滚动,双击退出。" };
-				rows[PS_BACK]   = (UiRow){ "返回", NULL, "回到播放控制。\nB 键同样可以。" };
+				rows[PS_BACK]   = (UiRow){ "返回", NULL, backhelp };
 
 				/* 上屏直接写说明,**不压暗**。
 				 * 原来先铺一层半透明黑,结果说明文字画在它下面(z 更低)
@@ -3377,8 +3476,9 @@ static int player_play_inner(const char *url, const char *title) {
 				                       (kUp & KEY_TOUCH) != 0, tp.px, tp.py);
 				switch (hit) {
 				case PS_3D:
-					s_pref_3d = !s_pref_3d;
+					s_pref_3d = (s_pref_3d + 1) % 3;
 					ui_set_3d(s_pref_3d != 0);
+					calc_output_size(p);
 					break;
 				case PS_SUB:
 					s_pref_sub = !s_pref_sub;
@@ -3521,69 +3621,125 @@ static int player_play_inner(const char *url, const char *title) {
 						ui_text_z(bx, BAR_Y - 33, 0.7f, UI_SHARP, UI_COL_WHITE, db);
 					}
 				}
-				/* 多 P 视频:这个位置放「选集」而不是「返回」。
-				 * 返回本来就有 B 键(下面那行提示里写着),而选集在播放中
-				 * 是没有别的入口的 —— 把唯一没有替代品的功能放在按钮上。
-				 * 单 P 视频照旧显示「返回」:这时选集按钮点了也没意义。 */
+				/* 按钮面板可滚动:3 行 x 3 列,可视区只放得下 2 行;
+				 * 进度条与 UP 主条固定在下面。触摸滑动滚动,松手判定点按。 */
+				static float bp_scroll = 0.0f, bp_y0 = 0.0f, bp_s0 = 0.0f;
+				static float bp_moved = 0.0f, bp_lx = 0.0f, bp_ly = 0.0f;
+				static bool bp_drag = false;
+				bool bp_click = false;
+				const float BP_Y = 46.0f, BP_H = 88.0f;
+				const float BP_MAX = 44.0f;
+				if (touched && tp.py >= BP_Y && tp.py < BP_Y + BP_H) {
+					bp_y0 = tp.py; bp_s0 = bp_scroll; bp_moved = 0;
+					bp_drag = true; bp_lx = tp.px; bp_ly = tp.py;
+				}
+				if (holding && bp_drag) {
+					bp_lx = tp.px; bp_ly = tp.py;
+					float dy = tp.py - bp_y0;
+					float ady = dy < 0 ? -dy : dy;
+					if (ady > bp_moved) bp_moved = ady;
+					bp_scroll = bp_s0 - dy;
+				}
+				if (!holding) {
+					if ((kUp & KEY_TOUCH) && bp_drag && bp_moved < 8.0f)
+						bp_click = true;
+					bp_drag = false;
+				}
+				if (bp_scroll < 0) bp_scroll = 0;
+				if (bp_scroll > BP_MAX) bp_scroll = BP_MAX;
+
+				ui_clip(0, BP_Y, 314, BP_H);
+				#define PB(x, ry, label, bg) \
+					ui_button((x), BP_Y + (ry) - bp_scroll, 96, 40, (label), \
+					          (bg), bp_click, bp_lx, bp_ly)
 				if (s_pg_n > 1) {
-					if (ui_button(10, 50, 96, 40, "选集", UI_COL_SEL,
-					              btn_touch, tp.px, tp.py)) {
+					if (PB(10, 0, "选集", UI_COL_SEL)) {
 						in_pages = true;
-						/* 选集页有自己的滚动状态,但设置页的列表控件是全局的
-						 * —— 先归零,免得两边互相污染 */
 						ui_list_reset();
-						/* 打开时把当前这一 P 大致居中,免得还要自己滑去找 */
 						pg_scroll = (float)s_pg_cur * 34.0f - 68.0f;
 						if (pg_scroll < 0) pg_scroll = 0;
 						pg_drag = pg_bardrag = false;
 						pg_moved = 0.0f;
-						/* 【不暂停】和评论区一致:上屏照常播,下屏翻列表。
-						 * 双屏机器上「上面放着、下面操作」本来就是最自然的
-						 * 用法,为翻个列表把视频停掉反而多此一举。 */
 					}
-				} else if (ui_button(10, 50, 96, 40, "返回", UI_COL_SEL,
-				                     btn_touch, tp.px, tp.py)) {
+				} else if (PB(10, 0, "返回", UI_COL_SEL)) {
 					p->quit = 1; ret = 0;
 				}
-				if (ui_button(112, 50, 96, 40, p->pause ? "播放" : "暂停",
-				              UI_COL_SEL, btn_touch, tp.px, tp.py)) do_pause = true;
-				if (ui_button(214, 50, 96, 40, "设置", UI_COL_SEL,
-				              btn_touch, tp.px, tp.py)) {
+				if (PB(112, 0, p->pause ? "播放" : "暂停", UI_COL_SEL))
+					do_pause = true;
+				if (PB(214, 0, "设置", UI_COL_SEL)) {
 					in_psettings = true;
-					ui_list_reset();   /* 滚动和高亮归零,别带着上次的状态进来 */
+					ui_list_reset();
 				}
-				/* 这一行只放得下一条。没声音优先:3D 那条是"可以更好",
-				 * 静音是"东西没按预期工作",后者更需要解释 */
-				if (!p->audio_ok && p->audio_err[0])
-					ui_text(10, 146, UI_SHARP, UI_COL_ACCENT, p->audio_err);
-				else if (s_pref_3d != 0 && s_cur_qn < 32)
-					ui_text(10, 146, UI_SHARP, UI_COL_ACCENT,
-					        "3D 建议切 480P 更清晰");
-				if (ui_button(10, 100, 96, 40,
-				              s_pref_danmaku ? "弹幕:开" : "弹幕:关",
-				              UI_COL_SEL, btn_touch, tp.px, tp.py)) {
+				if (PB(10, 46, s_pref_danmaku ? "弹幕:开" : "弹幕:关",
+				       UI_COL_SEL)) {
 					s_pref_danmaku = !s_pref_danmaku;
-					/* 【播放中改的也要存】原来只有设置页那个开关落盘,
-					 * 这里改完下个视频就被主程序的值覆盖回去 ——
-					 * 用户的感受是「关了又自己开回来」。
-					 * 同一个设置有两个入口时,两个都得落盘,
-					 * 否则「哪次算数」取决于用户从哪儿点的。 */
 					settings_set("danmaku", s_pref_danmaku);
 				}
-				if (ui_button(112, 100, 96, 40, "发弹幕",
-				              UI_COL_SEL, btn_touch, tp.px, tp.py))
+				if (PB(112, 46, "发弹幕", UI_COL_SEL))
 					want_dm_input = true;
-				/* 右下角:评论区。视频不暂停 —— 双屏机器上「上屏看片、
-				 * 下屏看评论」本来就是最自然的用法 */
-				if (ui_button(214, 100, 96, 40, "评论",
-				              UI_COL_SEL, btn_touch, tp.px, tp.py)) {
+				if (PB(214, 46, "评论", UI_COL_SEL)) {
 					in_comments = true;
 					if (s_meta_aid && comment_count() == 0 && !comment_loading())
 						comment_load_async(s_meta_aid, 1);
 				}
-				/* 3D 的说明挪到「设置」子页去了:主覆盖层这行是常用键位,
-				 * 塞进只在开 3D 时才有意义的话会挤掉真正常用的信息。 */
-				ui_text(10, 204, UI_SHARP, UI_COL_DIM, "A 暂停  B 返回");
+				if (PB(10, 92, "缓存", UI_COL_SEL)) {
+					if (s_meta_bvid[0]) {
+						if (cache_has_complete(s_meta_bvid)) {
+							snprintf(s_toast, sizeof(s_toast), "已缓存");
+						} else if (cache_is_queued(s_meta_bvid)) {
+							snprintf(s_toast, sizeof(s_toast), "已在缓存队列");
+						} else {
+							int dur = p->duration > 0.5 ? (int)p->duration
+							                            : s_meta_dur;
+							int rc = cache_enqueue(s_meta_bvid, s_cur_title,
+							                       s_up_name, s_up_mid,
+							                       s_meta_aid, s_meta_cid,
+							                       dur, s_cur_qn, s_meta_pic);
+							snprintf(s_toast, sizeof(s_toast),
+							         rc == 0 ? "已加入缓存队列" : "缓存队列已满");
+						}
+						s_toast_until = osGetTime() + 2500;
+					}
+				}
+				#undef PB
+				ui_unclip();
+				if (BP_MAX > 0) {
+					ui_rect(314, BP_Y, 4, BP_H, C2D_Color32(0x30, 0x30, 0x3C, 0xFF));
+					float bh = BP_H * BP_H / 132.0f;
+					if (bh < 16.0f) bh = 16.0f;
+					ui_rect(314, BP_Y + (BP_H - bh) * (bp_scroll / BP_MAX),
+					        4, bh, UI_COL_ACCENT);
+				}
+
+				/* UP 主信息条:高度约为暂停按钮一半多一点 */
+				if (s_up_mid) {
+					char upl[96];
+					snprintf(upl, sizeof(upl), "UP主: %.70s",
+					         s_up_name[0] ? s_up_name : "未知");
+					if (ui_button(10, 136, 300, 26, upl, UI_COL_SEL,
+					              btn_touch, tp.px, tp.py)) {
+						s_space_req = s_up_mid;
+						p->quit = 1; ret = 0;
+					}
+				} else if (s_up_name[0]) {
+					char upl[96];
+					snprintf(upl, sizeof(upl), "UP主: %.70s", s_up_name);
+					ui_text(10, 141, UI_SHARP, UI_COL_DIM, upl);
+				}
+				/* 底部提示:没声音/3D 提示优先,否则显示按键提示 */
+				if (!p->audio_ok && p->audio_err[0])
+					ui_text_clipped(10, 204, UI_SHARP, UI_COL_ACCENT,
+					                p->audio_err, 300);
+				else if (s_pref_3d != 0 && s_cur_qn < 32)
+					ui_text(10, 204, UI_SHARP, UI_COL_ACCENT,
+					        "3D 建议切 480P 更清晰");
+				else {
+					char hint[96];
+					snprintf(hint, sizeof(hint), "%s 暂停  %s 返回  %s 同步",
+					         keymap_label(KM_PLAY), keymap_label(KM_BACK),
+					         keymap_label(KM_SYNC));
+					ui_text_clipped(10, 204, UI_SHARP, UI_COL_DIM, hint, 300);
+				}
 			}
 			ui_end();
 
@@ -3735,6 +3891,7 @@ done:
 	}
 	ui_trace_sync("exit: comment_free");
 	comment_free();   /* 评论线程可能还在跑,收掉 */
+	if (p->local_fp) { fclose(p->local_fp); p->local_fp = NULL; }
 	if (p->ring.buf) { free(p->ring.buf); p->ring.buf = NULL; }
 	ui_trace_sync("exit: player_cleanup");
 	player_cleanup(p);
